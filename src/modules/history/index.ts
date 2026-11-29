@@ -1,0 +1,1 @@
+export { MyHistoryPage } from './MyHistoryPage';
