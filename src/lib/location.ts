@@ -97,10 +97,128 @@ export function findLocalityByName(name: string | null | undefined): BhopalLocal
   );
 }
 
+export type BrowserPermissionFeature = 'geolocation' | 'microphone';
+
+export type BrowserPermissionQueryState = 'granted' | 'prompt' | 'denied' | 'unknown';
+
+export type GeolocationErrorCode =
+  | 'denied'
+  | 'iframe_restricted'
+  | 'insecure_context'
+  | 'unsupported'
+  | 'unavailable'
+  | 'timeout'
+  | 'unknown';
+
+export class GeolocationRequestError extends Error {
+  readonly code: GeolocationErrorCode;
+
+  constructor(code: GeolocationErrorCode, message: string) {
+    super(message);
+    this.name = 'GeolocationRequestError';
+    this.code = code;
+  }
+}
+
+interface DocumentWithPolicy extends Document {
+  permissionsPolicy?: {
+    allowsFeature?: (feature: string) => boolean;
+  };
+  featurePolicy?: {
+    allowsFeature?: (feature: string) => boolean;
+  };
+}
+
+export function isRunningInIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    // Cross-origin frame access throws SecurityError when embedded in an iframe.
+    return true;
+  }
+}
+
+export function isPermissionPolicyBlocked(feature: BrowserPermissionFeature): boolean {
+  if (typeof document === 'undefined') return false;
+  const doc = document as DocumentWithPolicy;
+  try {
+    const policy = doc.permissionsPolicy ?? doc.featurePolicy;
+    if (policy && typeof policy.allowsFeature === 'function') {
+      return policy.allowsFeature(feature) === false;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+export async function getBrowserPermissionStatus(
+  feature: BrowserPermissionFeature
+): Promise<PermissionStatus | null> {
+  if (typeof navigator === 'undefined' || !navigator.permissions?.query) {
+    return null;
+  }
+  try {
+    return await navigator.permissions.query({
+      name: feature as PermissionName,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function queryBrowserPermission(
+  feature: BrowserPermissionFeature
+): Promise<BrowserPermissionQueryState> {
+  const status = await getBrowserPermissionStatus(feature);
+  if (!status) return 'unknown';
+  if (status.state === 'granted' || status.state === 'prompt' || status.state === 'denied') {
+    return status.state;
+  }
+  return 'unknown';
+}
+
+function isPolicyErrorMessage(message: string | undefined): boolean {
+  if (!message) return false;
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('permissions policy') ||
+    lower.includes('feature policy') ||
+    lower.includes('disabled in this document') ||
+    lower.includes('origin does not have permission')
+  );
+}
+
 export function requestBrowserGeolocation(): Promise<Coordinates> {
   return new Promise((resolve, reject) => {
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      reject(new Error('Browser geolocation is not supported on this device.'));
+      reject(
+        new GeolocationRequestError(
+          'unsupported',
+          'Browser location detection is not supported on this device. Please choose a Bhopal area manually.'
+        )
+      );
+      return;
+    }
+
+    if (typeof window !== 'undefined' && window.isSecureContext === false) {
+      reject(
+        new GeolocationRequestError(
+          'insecure_context',
+          'Location access requires a secure HTTPS connection. Please choose a Bhopal area manually.'
+        )
+      );
+      return;
+    }
+
+    if (isPermissionPolicyBlocked('geolocation')) {
+      reject(
+        new GeolocationRequestError(
+          'iframe_restricted',
+          'Location access is restricted inside this embedded preview frame. Open SmartQ directly in a browser tab and allow Location in browser settings, or choose a Bhopal area manually.'
+        )
+      );
       return;
     }
 
@@ -113,13 +231,42 @@ export function requestBrowserGeolocation(): Promise<Coordinates> {
       },
       (err) => {
         if (err.code === err.PERMISSION_DENIED) {
-          reject(new Error('Location permission was denied. Select a Bhopal locality manually instead.'));
+          if (isPolicyErrorMessage(err.message)) {
+            reject(
+              new GeolocationRequestError(
+                'iframe_restricted',
+                'Location access is restricted inside this embedded preview frame. Open SmartQ directly in a browser tab and allow Location in browser settings, or choose a Bhopal area manually.'
+              )
+            );
+            return;
+          }
+
+          const message = isRunningInIframe()
+            ? 'Location permission was denied. Enable Location in your browser site settings (or open SmartQ outside the preview frame) and tap Retry, or choose a Bhopal area manually.'
+            : 'Location permission was denied. Enable Location for this site in your browser settings and tap Retry, or choose a Bhopal area manually.';
+
+          reject(new GeolocationRequestError('denied', message));
         } else if (err.code === err.POSITION_UNAVAILABLE) {
-          reject(new Error('Current GPS location is unavailable. Select a Bhopal locality manually.'));
+          reject(
+            new GeolocationRequestError(
+              'unavailable',
+              'Current GPS location is temporarily unavailable. Tap Retry or choose a Bhopal area manually.'
+            )
+          );
         } else if (err.code === err.TIMEOUT) {
-          reject(new Error('Location detection timed out. Please try again or choose a locality.'));
+          reject(
+            new GeolocationRequestError(
+              'timeout',
+              'Location detection timed out. Please tap Retry or choose a Bhopal area manually.'
+            )
+          );
         } else {
-          reject(new Error('Unable to detect your location.'));
+          reject(
+            new GeolocationRequestError(
+              'unknown',
+              'Unable to detect your location right now. Tap Retry or choose a Bhopal area manually.'
+            )
+          );
         }
       },
       {

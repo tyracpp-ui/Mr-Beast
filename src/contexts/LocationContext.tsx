@@ -4,21 +4,26 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
 import {
   BHOPAL_LOCALITIES,
+  GeolocationRequestError,
   findLocalityByName,
+  getBrowserPermissionStatus,
   hasValidCoordinates,
   requestBrowserGeolocation,
   type BhopalLocality,
   type Coordinates,
+  type GeolocationErrorCode,
 } from '../lib/location';
 import { businessService } from '../services';
 import { useAuth } from './AuthContext';
 
 export type LocationSource = 'locality' | 'gps' | 'profile';
+export type GpsPermissionState = 'idle' | 'granted' | GeolocationErrorCode;
 
 export interface ActiveLocation {
   source: LocationSource;
@@ -38,7 +43,13 @@ export interface LocationContextValue {
   savedProfileLocation: SavedProfileLocation | null;
   isDetectingGps: boolean;
   gpsError: string | null;
+  gpsPermissionState: GpsPermissionState;
   selectLocality: (localityId: string) => void;
+  selectCustomLocation: (preset: {
+    label: string;
+    coords: Coordinates;
+    localityId?: string | null;
+  }) => void;
   detectGpsLocation: () => Promise<void>;
   useSavedProfileLocation: () => void;
   clearGpsError: () => void;
@@ -65,6 +76,8 @@ export function LocationProvider({ children }: LocationProviderProps) {
   });
   const [isDetectingGps, setIsDetectingGps] = useState(false);
   const [gpsError, setGpsError] = useState<string | null>(null);
+  const [gpsPermissionState, setGpsPermissionState] = useState<GpsPermissionState>('idle');
+  const isDetectingGpsRef = useRef(false);
 
   const refreshLocalities = useCallback(async () => {
     const res = await businessService.listActiveLocalities();
@@ -86,6 +99,41 @@ export function LocationProvider({ children }: LocationProviderProps) {
   useEffect(() => {
     void refreshLocalities();
   }, [refreshLocalities]);
+
+  // Passively observe browser geolocation permission changes without triggering any prompt
+  useEffect(() => {
+    let active = true;
+    let statusRef: PermissionStatus | null = null;
+
+    const handleChange = () => {
+      if (!active || !statusRef) return;
+      if (statusRef.state === 'granted') {
+        setGpsError(null);
+        setGpsPermissionState('granted');
+      } else if (statusRef.state === 'prompt') {
+        setGpsError(null);
+        setGpsPermissionState('idle');
+      } else if (statusRef.state === 'denied') {
+        setGpsPermissionState('denied');
+      }
+    };
+
+    void getBrowserPermissionStatus('geolocation').then((status) => {
+      if (!active || !status) return;
+      statusRef = status;
+      if (status.state === 'granted') {
+        setGpsPermissionState('granted');
+      } else if (status.state === 'denied') {
+        setGpsPermissionState('denied');
+      }
+      status.addEventListener?.('change', handleChange);
+    });
+
+    return () => {
+      active = false;
+      statusRef?.removeEventListener?.('change', handleChange);
+    };
+  }, []);
 
   // Merge DB-imported Bhopal localities with core reference list, keeping City Center first & deduplicated
   const localities = useMemo<BhopalLocality[]>(() => {
@@ -147,11 +195,39 @@ export function LocationProvider({ children }: LocationProviderProps) {
     [localities]
   );
 
+  const selectCustomLocation = useCallback(
+    (preset: { label: string; coords: Coordinates; localityId?: string | null }) => {
+      setGpsError(null);
+      if (preset.localityId) {
+        const matched = localities.find((loc) => loc.id === preset.localityId);
+        if (matched) {
+          setLocation({
+            source: 'locality',
+            label: matched.name,
+            localityId: matched.id,
+            coords: { lat: matched.lat, lng: matched.lng },
+          });
+          return;
+        }
+      }
+      setLocation({
+        source: 'profile',
+        label: preset.label,
+        localityId: null,
+        coords: preset.coords,
+      });
+    },
+    [localities]
+  );
+
   const detectGpsLocation = useCallback(async () => {
+    if (isDetectingGpsRef.current) return;
+    isDetectingGpsRef.current = true;
     setIsDetectingGps(true);
     setGpsError(null);
     try {
       const coords = await requestBrowserGeolocation();
+      setGpsPermissionState('granted');
       setLocation({
         source: 'gps',
         label: 'Current GPS Location',
@@ -159,8 +235,19 @@ export function LocationProvider({ children }: LocationProviderProps) {
         coords,
       });
     } catch (err) {
-      setGpsError(err instanceof Error ? err.message : 'Unable to detect GPS location.');
+      if (err instanceof GeolocationRequestError) {
+        setGpsPermissionState(err.code);
+        setGpsError(err.message);
+      } else {
+        setGpsPermissionState('unknown');
+        setGpsError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to detect GPS location. Please choose a Bhopal area manually.'
+        );
+      }
     } finally {
+      isDetectingGpsRef.current = false;
       setIsDetectingGps(false);
     }
   }, []);
@@ -187,7 +274,9 @@ export function LocationProvider({ children }: LocationProviderProps) {
       savedProfileLocation,
       isDetectingGps,
       gpsError,
+      gpsPermissionState,
       selectLocality,
+      selectCustomLocation,
       detectGpsLocation,
       useSavedProfileLocation,
       clearGpsError,
@@ -199,7 +288,9 @@ export function LocationProvider({ children }: LocationProviderProps) {
       savedProfileLocation,
       isDetectingGps,
       gpsError,
+      gpsPermissionState,
       selectLocality,
+      selectCustomLocation,
       detectGpsLocation,
       useSavedProfileLocation,
       clearGpsError,

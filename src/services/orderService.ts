@@ -1,3 +1,4 @@
+import { isBookableBusinessRow } from '../lib/osmSafety';
 import { getSupabaseClient, sanitizeSupabaseError } from '../lib/supabase';
 import type {
   OrderLineItem,
@@ -392,7 +393,29 @@ export const orderService = {
     }
 
     // Fallback when create_validated_order RPC is not yet deployed:
-    // Re-fetch authoritative product prices & stock directly from public.products
+    // Re-fetch authoritative business eligibility + product prices & stock directly from Postgres
+    const { data: bizRow, error: bizError } = await client
+      .from('businesses')
+      .select('id, status, booking_enabled, queue_paused, is_active, data_source, verification_status')
+      .eq('id', params.businessId)
+      .maybeSingle();
+
+    if (bizError) {
+      return {
+        data: null,
+        error: sanitizeSupabaseError(bizError.message),
+        connected: true,
+      };
+    }
+
+    if (!bizRow || !isBookableBusinessRow(bizRow as Record<string, unknown>)) {
+      return {
+        data: null,
+        error: 'This business is not verified or currently accepting SmartQ pickup orders.',
+        connected: true,
+      };
+    }
+
     const productIds = Array.from(requestedQtyMap.keys());
     const { data: productRows, error: productsError } = await client
       .from('products')

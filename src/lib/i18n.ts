@@ -903,6 +903,19 @@ const EN_TRANSLATIONS = {
   'auth.page.backHome': 'Back to SmartQ Home',
   'auth.page.subtitle':
     'Sign in with your SmartQ account, create a Customer or Business Owner profile, or launch a live demo session.',
+  'customer.hubTitle': 'Customer Queue & Orders Hub',
+  'customer.hubDesc':
+    'Monitor your live digital tokens, pickup orders, past visits, and turn alerts in one workspace.',
+  'customer.activeTokensCard': 'Active Tokens',
+  'customer.recentOrdersCard': 'Pickup Orders',
+  'customer.bookNewVisit': 'Find Local Services',
+  'customer.alertsSettings': 'Turn & Push Alerts',
+  'tokens.switchCounter': 'Switch Counter',
+  'tokens.switchingCounter': 'Updating counter...',
+  'tokens.anyCounter': 'Any Available Counter',
+  'tokens.bookAgain': 'Book Again',
+  'tokens.pendingFeedbackBanner': 'You have completed visits ready for feedback.',
+  'tokens.rateCompletedVisits': 'Review Visits',
 } as const;
 
 export type TranslationKey = keyof typeof EN_TRANSLATIONS;
@@ -1767,6 +1780,19 @@ const HI_TRANSLATIONS: Record<TranslationKey, string> = {
   'auth.page.backHome': 'SmartQ होम पर लौटें',
   'auth.page.subtitle':
     'अपने SmartQ खाते से साइन इन करें, ग्राहक या व्यवसाय मालिक प्रोफ़ाइल बनाएँ, या लाइव डेमो सत्र शुरू करें।',
+  'customer.hubTitle': 'ग्राहक कतार और ऑर्डर हब',
+  'customer.hubDesc':
+    'अपने लाइव डिजिटल टोकन, पिकअप ऑर्डर, पिछली विज़िट और टर्न अलर्ट एक ही स्थान पर देखें।',
+  'customer.activeTokensCard': 'सक्रिय टोकन',
+  'customer.recentOrdersCard': 'पिकअप ऑर्डर',
+  'customer.bookNewVisit': 'स्थानीय सेवाएँ खोजें',
+  'customer.alertsSettings': 'टर्न और पुश अलर्ट',
+  'tokens.switchCounter': 'काउंटर बदलें',
+  'tokens.switchingCounter': 'काउंटर अपडेट हो रहा है...',
+  'tokens.anyCounter': 'कोई भी उपलब्ध काउंटर',
+  'tokens.bookAgain': 'फिर से बुक करें',
+  'tokens.pendingFeedbackBanner': 'आपकी पूर्ण हुई विज़िट फ़ीडबैक के लिए तैयार हैं।',
+  'tokens.rateCompletedVisits': 'विज़िट की समीक्षा करें',
 };
 
 const TRANSLATIONS: Record<SupportedLanguage, Record<TranslationKey, string>> = {

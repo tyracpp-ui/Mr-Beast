@@ -1,8 +1,14 @@
-import { HeartHandshake, Monitor, Plus, Save, Trash2 } from 'lucide-react';
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { Bell, CheckCircle2, HeartHandshake, Monitor, Plus, Save, Sparkles, Trash2, UserPlus } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { StatusSurface } from '../../components';
 import { useAuth } from '../../contexts/AuthContext';
+import {
+  buildOnboardingChecklist,
+  evaluateBusinessVerificationReadiness,
+  getCategoryServiceTemplates,
+  isOsmListing,
+} from '../../lib/businessIntelligence';
 import { SERVICE_CATEGORIES } from '../../lib/categories';
 import { BHOPAL_LOCALITIES } from '../../lib/location';
 import {
@@ -49,7 +55,10 @@ export function BusinessSetupPage({ business, onBusinessSaved }: BusinessSetupPa
   const [noShowGraceMinutes, setNoShowGraceMinutes] = useState(
     String(business?.no_show_grace_minutes ?? 5)
   );
-  const [bookingEnabled, setBookingEnabled] = useState(business?.supports_smartq_booking ?? true);
+  const canToggleLiveBooking = Boolean(business && business.is_verified && !isOsmListing(business));
+  const [bookingEnabled, setBookingEnabled] = useState(
+    canToggleLiveBooking ? (business?.supports_smartq_booking ?? false) : false
+  );
   const [queuePaused, setQueuePaused] = useState(business?.queue_paused ?? false);
   const [priorityEnabled, setPriorityEnabled] = useState(business?.priority_enabled ?? true);
   const [priorityRatio, setPriorityRatio] = useState(
@@ -70,12 +79,15 @@ export function BusinessSetupPage({ business, onBusinessSaved }: BusinessSetupPa
   const [serviceError, setServiceError] = useState<string | null>(null);
   const [isAddingService, setIsAddingService] = useState(false);
 
-  // Counters state
+  // Counters & staff assignment state
   const [counters, setCounters] = useState<BusinessCounterItem[]>([]);
   const [newCounterName, setNewCounterName] = useState('');
   const [newCounterNumber, setNewCounterNumber] = useState('');
   const [counterError, setCounterError] = useState<string | null>(null);
+  const [counterSuccess, setCounterSuccess] = useState<string | null>(null);
   const [isAddingCounter, setIsAddingCounter] = useState(false);
+  const [staffEmailByCounterId, setStaffEmailByCounterId] = useState<Record<string, string>>({});
+  const [assigningCounterId, setAssigningCounterId] = useState<string | null>(null);
 
   // Sync form when selected business switches
   useEffect(() => {
@@ -104,7 +116,11 @@ export function BusinessSetupPage({ business, onBusinessSaved }: BusinessSetupPa
           : ''
     );
     setNoShowGraceMinutes(String(business?.no_show_grace_minutes ?? 5));
-    setBookingEnabled(business?.supports_smartq_booking ?? true);
+    setBookingEnabled(
+      business && business.is_verified && !isOsmListing(business)
+        ? (business.supports_smartq_booking ?? false)
+        : false
+    );
     setQueuePaused(business?.queue_paused ?? false);
     setPriorityEnabled(business?.priority_enabled ?? true);
     setPriorityRatio(clampPriorityRatio(business?.priority_ratio ?? DEFAULT_PRIORITY_RATIO));
@@ -190,7 +206,7 @@ export function BusinessSetupPage({ business, onBusinessSaved }: BusinessSetupPa
       phone: phone.trim() || null,
       opening_hours: openingHours.trim() || null,
       no_show_grace_minutes: grace,
-      booking_enabled: bookingEnabled,
+      booking_enabled: canToggleLiveBooking ? bookingEnabled : false,
       queue_paused: queuePaused,
       priority_enabled: priorityEnabled,
       priority_ratio: clampPriorityRatio(priorityRatio),
@@ -321,6 +337,71 @@ export function BusinessSetupPage({ business, onBusinessSaved }: BusinessSetupPa
     await loadChildResources(business.id);
   };
 
+  const handleApplyServiceTemplates = async () => {
+    if (!business?.id) return;
+    setServiceError(null);
+    const existingNames = new Set(services.map((s) => s.name.trim().toLowerCase()));
+    const templates = getCategoryServiceTemplates(category).filter(
+      (tpl) => !existingNames.has(tpl.name.toLowerCase())
+    );
+    if (templates.length === 0) {
+      setServiceError('All recommended templates for this category are already added.');
+      return;
+    }
+
+    setIsAddingService(true);
+    for (const tpl of templates) {
+      await ownerService.createService(business.id, tpl);
+    }
+    setIsAddingService(false);
+    await loadChildResources(business.id);
+  };
+
+  const handleAssignCounterStaff = async (counterId: string, clear = false) => {
+    if (!business?.id) return;
+    setCounterError(null);
+    setCounterSuccess(null);
+    const emailInput = clear ? null : (staffEmailByCounterId[counterId] ?? '').trim();
+    if (!clear && !emailInput) {
+      setCounterError('Enter a staff account email address to assign.');
+      return;
+    }
+
+    setAssigningCounterId(counterId);
+    const res = await ownerService.assignCounterStaff(business.id, counterId, emailInput);
+    setAssigningCounterId(null);
+
+    if (res.error) {
+      setCounterError(res.error);
+      return;
+    }
+
+    setCounterSuccess(
+      clear
+        ? 'Removed staff assignment from counter.'
+        : `Assigned staff operator (${emailInput}) to counter.`
+    );
+    setStaffEmailByCounterId((prev) => ({ ...prev, [counterId]: '' }));
+    await loadChildResources(business.id);
+  };
+
+  const onboardingChecklist = useMemo(
+    () => buildOnboardingChecklist({ business, services, counters }),
+    [business, services, counters]
+  );
+
+  const verificationReadiness = useMemo(
+    () =>
+      business
+        ? evaluateBusinessVerificationReadiness({
+            business,
+            activeServicesCount: services.filter((s) => s.is_active).length,
+            activeCountersCount: counters.filter((c) => c.is_active).length,
+          })
+        : null,
+    [business, services, counters]
+  );
+
   const localitiesWithoutAll = BHOPAL_LOCALITIES.filter((l) => l.id !== 'bhopal_center');
 
   return (
@@ -331,6 +412,76 @@ export function BusinessSetupPage({ business, onBusinessSaved }: BusinessSetupPa
           title={profileMessage.type === 'success' ? 'Saved' : 'Unable to save profile'}
           description={profileMessage.text}
         />
+      ) : null}
+
+      {/* Verification Status & Guided Onboarding Checklist */}
+      {business ? (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <section className="sq-glass-card p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-bold text-[var(--sq-text-strong)]">
+                Verification &amp; Booking Status
+              </h2>
+              <span
+                className={`text-xs font-bold capitalize ${
+                  business.is_verified && business.supports_smartq_booking
+                    ? 'text-[var(--sq-success-text)]'
+                    : 'text-[var(--sq-warn-text)]'
+                }`}
+              >
+                {business.status ?? 'pending'}
+              </span>
+            </div>
+            <p className="text-xs text-[var(--sq-text-muted)] leading-relaxed">
+              {business.is_verified && business.supports_smartq_booking
+                ? 'Your business is verified and live for digital token booking and pickup orders.'
+                : verificationReadiness && verificationReadiness.blockingReasons.length > 0
+                  ? `Before an administrator approves live booking: ${verificationReadiness.blockingReasons.join(' · ')}.`
+                  : 'Your business profile is ready for administrator verification review.'}
+            </p>
+            <div className="pt-1">
+              <Link
+                to="/account"
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--sq-accent)] hover:underline"
+              >
+                <Bell className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Manage Notification &amp; Push Preferences →</span>
+              </Link>
+            </div>
+          </section>
+
+          <section className="sq-glass-card p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-bold text-[var(--sq-text-strong)]">
+                Guided Onboarding ({onboardingChecklist.completedCount}/{onboardingChecklist.totalCount})
+              </h2>
+              <span className="text-xs font-mono font-bold text-[var(--sq-accent)]">
+                {onboardingChecklist.percentComplete}%
+              </span>
+            </div>
+            <ul className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 text-xs">
+              {onboardingChecklist.steps.map((step) => (
+                <li key={step.id} className="flex items-center gap-1.5">
+                  <CheckCircle2
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      step.completed ? 'text-[var(--sq-success-text)]' : 'text-[var(--sq-text-subtle)]'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span
+                    className={
+                      step.completed
+                        ? 'text-[var(--sq-text-muted)] line-through'
+                        : 'text-[var(--sq-text-strong)] font-medium'
+                    }
+                  >
+                    {step.label}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </section>
+        </div>
       ) : null}
 
       {/* Shop Profile Form */}
@@ -567,39 +718,117 @@ export function BusinessSetupPage({ business, onBusinessSaved }: BusinessSetupPa
             </div>
           </div>
 
-          {/* Operational Toggles */}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 pt-3 border-t border-[var(--sq-border)]">
-            <label className="flex items-start gap-3 rounded-2xl border border-[var(--sq-border)] bg-[var(--sq-surface-soft)] p-3.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={bookingEnabled}
-                onChange={(e) => setBookingEnabled(e.target.checked)}
-                className="mt-0.5 h-4 w-4 rounded border-[var(--sq-border-strong)] accent-[var(--sq-accent)]"
-              />
+          {/* Operating Status & Temporary Closure Controls */}
+          <div className="space-y-3 pt-3 border-t border-[var(--sq-border)]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <p className="text-sm font-semibold text-[var(--sq-text-strong)]">
-                  Enable Digital Token Booking
+                <p className="text-sm font-bold text-[var(--sq-text-strong)]">
+                  Operating Status &amp; Temporary Closure
                 </p>
                 <p className="text-xs text-[var(--sq-text-muted)]">
-                  Allow customers to book tokens via /shop/{slug || 'your-slug'}.
+                  Quickly switch between open operations, a short queue pause, or temporary shop closure.
                 </p>
               </div>
-            </label>
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  disabled={!canToggleLiveBooking}
+                  onClick={() => {
+                    setBookingEnabled(true);
+                    setQueuePaused(false);
+                  }}
+                  aria-pressed={canToggleLiveBooking && bookingEnabled && !queuePaused}
+                  className={`min-h-[36px] rounded-xl border px-3 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                    canToggleLiveBooking && bookingEnabled && !queuePaused
+                      ? 'border-[var(--sq-success-border)] bg-[var(--sq-success-bg)] text-[var(--sq-success-text)]'
+                      : 'border-[var(--sq-border)] bg-[var(--sq-surface-soft)] text-[var(--sq-text-muted)]'
+                  }`}
+                >
+                  Open &amp; Live
+                </button>
+                <button
+                  type="button"
+                  disabled={!canToggleLiveBooking}
+                  onClick={() => {
+                    setBookingEnabled(true);
+                    setQueuePaused(true);
+                  }}
+                  aria-pressed={canToggleLiveBooking && bookingEnabled && queuePaused}
+                  className={`min-h-[36px] rounded-xl border px-3 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                    canToggleLiveBooking && bookingEnabled && queuePaused
+                      ? 'border-[var(--sq-warn-border)] bg-[var(--sq-warn-bg)] text-[var(--sq-warn-text)]'
+                      : 'border-[var(--sq-border)] bg-[var(--sq-surface-soft)] text-[var(--sq-text-muted)]'
+                  }`}
+                >
+                  Queue Paused
+                </button>
+                <button
+                  type="button"
+                  disabled={!canToggleLiveBooking}
+                  onClick={() => {
+                    setBookingEnabled(false);
+                    setQueuePaused(true);
+                  }}
+                  aria-pressed={!canToggleLiveBooking || (!bookingEnabled && queuePaused)}
+                  className={`min-h-[36px] rounded-xl border px-3 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                    canToggleLiveBooking && !bookingEnabled && queuePaused
+                      ? 'border-[var(--sq-danger-border)] bg-[var(--sq-danger-bg)] text-[var(--sq-danger-text)]'
+                      : 'border-[var(--sq-border)] bg-[var(--sq-surface-soft)] text-[var(--sq-text-muted)]'
+                  }`}
+                >
+                  Temporarily Closed
+                </button>
+              </div>
+            </div>
 
-            <label className="flex items-start gap-3 rounded-2xl border border-[var(--sq-border)] bg-[var(--sq-surface-soft)] p-3.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={queuePaused}
-                onChange={(e) => setQueuePaused(e.target.checked)}
-                className="mt-0.5 h-4 w-4 rounded border-[var(--sq-border-strong)] accent-[var(--sq-accent)]"
-              />
-              <div>
-                <p className="text-sm font-semibold text-[var(--sq-text-strong)]">Pause Queue</p>
-                <p className="text-xs text-[var(--sq-text-muted)]">
-                  Temporarily hold new check-ins while preserving active tokens.
-                </p>
-              </div>
-            </label>
+            {!canToggleLiveBooking ? (
+              <p className="rounded-xl border border-[var(--sq-warn-border)] bg-[var(--sq-warn-bg)] px-3.5 py-2 text-xs text-[var(--sq-warn-text)]">
+                {business && isOsmListing(business)
+                  ? 'OpenStreetMap directory listings remain unverified and cannot enable digital booking.'
+                  : 'New and pending businesses stay non-bookable by default until an administrator verifies your listing, services, and counters.'}
+              </p>
+            ) : null}
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label
+                className={`flex items-start gap-3 rounded-2xl border border-[var(--sq-border)] bg-[var(--sq-surface-soft)] p-3.5 ${
+                  canToggleLiveBooking ? 'cursor-pointer' : 'opacity-65 cursor-not-allowed'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={canToggleLiveBooking ? bookingEnabled : false}
+                  disabled={!canToggleLiveBooking}
+                  onChange={(e) => setBookingEnabled(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-[var(--sq-border-strong)] accent-[var(--sq-accent)] disabled:cursor-not-allowed"
+                />
+                <div>
+                  <p className="text-sm font-semibold text-[var(--sq-text-strong)]">
+                    Enable Digital Token Booking
+                  </p>
+                  <p className="text-xs text-[var(--sq-text-muted)]">
+                    {canToggleLiveBooking
+                      ? `Allow customers to book tokens via /shop/${slug || 'your-slug'}.`
+                      : 'Locked until administrator verification is approved.'}
+                  </p>
+                </div>
+              </label>
+
+              <label className="flex items-start gap-3 rounded-2xl border border-[var(--sq-border)] bg-[var(--sq-surface-soft)] p-3.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={queuePaused}
+                  onChange={(e) => setQueuePaused(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-[var(--sq-border-strong)] accent-[var(--sq-accent)]"
+                />
+                <div>
+                  <p className="text-sm font-semibold text-[var(--sq-text-strong)]">Pause Queue</p>
+                  <p className="text-xs text-[var(--sq-text-muted)]">
+                    Temporarily hold new check-ins while preserving active tokens.
+                  </p>
+                </div>
+              </label>
+            </div>
           </div>
 
           {/* Phase 13: Senior Citizen Priority Policy Controls */}
@@ -720,11 +949,22 @@ export function BusinessSetupPage({ business, onBusinessSaved }: BusinessSetupPa
       {/* Services Management */}
       {business ? (
         <section className="sq-glass-card overflow-hidden">
-          <div className="px-5 py-4 border-b border-[var(--sq-border)]">
-            <h2 className="text-sm font-bold text-[var(--sq-text-strong)]">Services</h2>
-            <p className="text-xs text-[var(--sq-text-muted)] mt-0.5">
-              Define services, average service duration (used for ETA calculations), and optional fees.
-            </p>
+          <div className="px-5 py-4 border-b border-[var(--sq-border)] flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-[var(--sq-text-strong)]">Services</h2>
+              <p className="text-xs text-[var(--sq-text-muted)] mt-0.5">
+                Define services, average service duration (used for ETA calculations), and optional fees.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={isAddingService}
+              onClick={() => void handleApplyServiceTemplates()}
+              className="sq-btn-secondary inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold disabled:opacity-50 whitespace-nowrap"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-[var(--sq-accent)]" aria-hidden="true" />
+              <span>Add Recommended Templates</span>
+            </button>
           </div>
 
           <div className="p-5 space-y-4">
@@ -859,6 +1099,11 @@ export function BusinessSetupPage({ business, onBusinessSaved }: BusinessSetupPa
                 {counterError}
               </p>
             ) : null}
+            {counterSuccess ? (
+              <p role="status" className="text-xs font-semibold text-[var(--sq-success-text)]">
+                {counterSuccess}
+              </p>
+            ) : null}
 
             <form
               onSubmit={handleAddCounter}
@@ -912,39 +1157,83 @@ export function BusinessSetupPage({ business, onBusinessSaved }: BusinessSetupPa
               <p className="text-sm text-[var(--sq-text-muted)] pt-2">No counters configured yet.</p>
             ) : (
               <div className="divide-y divide-[var(--sq-border)] border-t border-[var(--sq-border)]">
-                {counters.map((counter) => (
-                  <div
-                    key={counter.id}
-                    className="py-3 flex flex-wrap items-center justify-between gap-3 text-sm"
-                  >
-                    <div className="min-w-0">
-                      <p className="font-semibold text-[var(--sq-text-strong)]">
-                        {counter.name}
-                        {counter.counter_number ? ` (#${counter.counter_number})` : ''}
-                      </p>
-                      <p className="text-xs text-[var(--sq-text-muted)]">
-                        {counter.is_active ? 'Active / Open' : 'Closed'}
-                      </p>
+                {counters.map((counter) => {
+                  const isAssigning = assigningCounterId === counter.id;
+                  return (
+                    <div key={counter.id} className="py-3.5 space-y-2.5 text-sm">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="font-semibold text-[var(--sq-text-strong)]">
+                            {counter.name}
+                            {counter.counter_number ? ` (#${counter.counter_number})` : ''}
+                          </p>
+                          <p className="text-xs text-[var(--sq-text-muted)]">
+                            {counter.is_active ? 'Active / Open' : 'Closed'}
+                            {counter.operator_id
+                              ? ` · Staff Assigned (${counter.operator_id.slice(0, 8)})`
+                              : ' · No staff assigned'}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleCounter(counter)}
+                            className="sq-btn-secondary rounded-xl px-3 py-1.5 text-xs font-semibold"
+                          >
+                            {counter.is_active ? 'Close' : 'Open'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteCounter(counter.id)}
+                            aria-label={`Delete ${counter.name}`}
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-[var(--sq-border)] text-[var(--sq-text-muted)] hover:text-[var(--sq-danger-text)] hover:border-[var(--sq-danger-border)] transition-colors"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Staff Operator Assignment */}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label htmlFor={`staff-email-${counter.id}`} className="sr-only">
+                          Staff email for {counter.name}
+                        </label>
+                        <input
+                          id={`staff-email-${counter.id}`}
+                          type="email"
+                          value={staffEmailByCounterId[counter.id] ?? ''}
+                          onChange={(e) =>
+                            setStaffEmailByCounterId((prev) => ({
+                              ...prev,
+                              [counter.id]: e.target.value,
+                            }))
+                          }
+                          placeholder="Assign staff account by email (role: staff)"
+                          className="sq-input flex-1 min-w-[200px] min-h-[36px] px-3 py-1 text-xs"
+                        />
+                        <button
+                          type="button"
+                          disabled={isAssigning}
+                          onClick={() => void handleAssignCounterStaff(counter.id, false)}
+                          className="sq-btn-secondary inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-3 py-1 text-xs font-semibold disabled:opacity-50 whitespace-nowrap"
+                        >
+                          <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>{isAssigning ? 'Saving...' : 'Assign Staff'}</span>
+                        </button>
+                        {counter.operator_id ? (
+                          <button
+                            type="button"
+                            disabled={isAssigning}
+                            onClick={() => void handleAssignCounterStaff(counter.id, true)}
+                            className="inline-flex min-h-[36px] items-center rounded-xl border border-[var(--sq-border)] px-3 py-1 text-xs font-semibold text-[var(--sq-text-muted)] hover:text-[var(--sq-danger-text)] whitespace-nowrap"
+                          >
+                            Unassign
+                          </button>
+                        ) : null}
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => void handleToggleCounter(counter)}
-                        className="sq-btn-secondary rounded-xl px-3 py-1.5 text-xs font-semibold"
-                      >
-                        {counter.is_active ? 'Close' : 'Open'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteCounter(counter.id)}
-                        aria-label={`Delete ${counter.name}`}
-                        className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-[var(--sq-border)] text-[var(--sq-text-muted)] hover:text-[var(--sq-danger-text)] hover:border-[var(--sq-danger-border)] transition-colors"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

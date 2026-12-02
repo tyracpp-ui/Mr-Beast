@@ -1,6 +1,7 @@
 import { normalizeBusinessCategory } from './categories';
 import { DEMO_DATA_SOURCE_MARKER } from './demo';
 import { hasValidCoordinates } from './location';
+import { isOpenStreetMapSourceLike } from './osmSafety';
 import { slugifyBusinessName } from './queue';
 
 export const BULK_IMPORT_TEMPLATE_HEADERS = [
@@ -198,10 +199,14 @@ export interface ImportProductSeed {
 export function isOpenStreetMapSource(row: {
   data_source?: string | null;
   verification_status?: string | null;
+  source?: unknown;
+  provider?: unknown;
+  dataset?: unknown;
+  origin?: unknown;
+  osm_id?: unknown;
+  osm_type?: unknown;
 }): boolean {
-  const combined = `${row.data_source ?? ''} ${row.verification_status ?? ''}`.trim();
-  if (!combined) return false;
-  return /(?:^|[^a-z])osm(?:[^a-z]|$)|openstreetmap|open\s*street\s*map|overpass/i.test(combined);
+  return isOpenStreetMapSourceLike(row);
 }
 
 export interface ParsedImportRow {
@@ -617,6 +622,12 @@ function normalizeOsmTagsRecord(
   ]);
   const city = getTag(['addr:city', 'city']) || 'Bhopal';
 
+  const explicitSource = getTag(['data_source']);
+  const safeOsmSource =
+    explicitSource && isOpenStreetMapSourceLike({ data_source: explicitSource })
+      ? explicitSource
+      : 'openstreetmap_overpass';
+
   return {
     name,
     category: explicitCategory || inferred.category,
@@ -629,7 +640,7 @@ function normalizeOsmTagsRecord(
     lng,
     opening_hours: getTag(['opening_hours']),
     public_phone: getTag(['phone', 'contact:phone', 'public_phone', 'mobile']),
-    data_source: getTag(['data_source']) || 'openstreetmap_overpass',
+    data_source: safeOsmSource,
     verification_status: 'unverified',
     booking_enabled: false,
     is_demo: false,
@@ -883,6 +894,12 @@ export async function validateImportRecordsInChunks(params: {
     const isOsm = isOpenStreetMapSource({
       data_source: dataSource,
       verification_status: rawVerificationStatus,
+      source: record.source,
+      provider: record.provider,
+      dataset: record.dataset,
+      origin: record.origin,
+      osm_id: record.osm_id,
+      osm_type: record.osm_type,
     });
     const verificationStatus = isOsm
       ? !rawVerificationStatus ||

@@ -1,5 +1,5 @@
-import { calculateBasicWaitMinutes } from './eta';
-import type { QueueTokenRecord, QueueTokenStatus, TokenQrPayload } from '../services/types';
+import { calculateBasicWaitMinutes } from './eta.ts';
+import type { QueueTokenRecord, QueueTokenStatus, TokenQrPayload } from '../services/types.ts';
 
 export const ACTIVE_TOKEN_STATUSES: readonly QueueTokenStatus[] = [
   'waiting',
@@ -156,12 +156,15 @@ export function slugifyBusinessName(name: string): string {
     .replace(/^-|-$/g, '');
 }
 
-export function getTodayIsoDate(): string {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+const IST_OFFSET_MS = 330 * 60 * 1000;
+
+export function getTodayIsoDate(nowMs: number = Date.now()): string {
+  return new Date(nowMs + IST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+export function getIstStartOfTodayIso(nowMs: number = Date.now()): string {
+  const istDate = getTodayIsoDate(nowMs);
+  return `${istDate}T00:00:00+05:30`;
 }
 
 export function getNotificationPermissionState(): NotificationPermission | 'unsupported' {

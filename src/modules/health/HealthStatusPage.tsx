@@ -225,7 +225,11 @@ export function HealthStatusPage() {
                 </td>
                 <td className="py-3.5 px-5 text-[var(--sq-text-muted)]">
                   {configStatus.clientInitialized
-                    ? 'Centralized Supabase client instance is active'
+                    ? `Centralized Supabase client is active (source: ${
+                        configStatus.configSource === 'runtime_server'
+                          ? 'Server Runtime Config'
+                          : 'Vite Build Environment'
+                      })`
                     : 'Deferred until valid Project URL and Anon/Publishable key are available'}
                 </td>
               </tr>

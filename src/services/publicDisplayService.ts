@@ -1,4 +1,5 @@
 import { calculateBusinessQueueEtaSummary, isCounterAvailable } from '../lib/eta';
+import { isLiveQueueEligibleBusiness, isOpenStreetMapSourceLike } from '../lib/osmSafety';
 import {
   DEFAULT_PRIORITY_RATIO,
   clampPriorityRatio,
@@ -25,7 +26,7 @@ const NOT_CONNECTED_ERROR = 'Supabase not connected yet';
 // Strictly non-PII column projection for public live displays.
 // Never selects customer_id, qr_secret, phone, email, or any private booking field.
 const ANONYMIZED_PUBLIC_TOKEN_COLUMNS =
-  'id, business_id, service_id, counter_id, token_number, display_token, status, priority, queue_date, called_at, serving_started_at, completed_at, no_show_deadline, created_at';
+  'id, business_id, service_id, counter_id, token_number, status, is_priority, queue_date, called_at, serving_at, completed_at, no_show_deadline, created_at';
 
 function toStringOrNull(value: unknown): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
@@ -215,11 +216,78 @@ function buildSnapshotFromEntities(params: {
   };
 }
 
+export async function fetchAnonymizedBusinessLiveQueuePayload(identifier: string): Promise<{
+  business: Record<string, unknown>;
+  counters: BusinessCounterItem[];
+  serviceDurationsById: Map<string, number | null>;
+  todayTokens: QueueTokenRecord[];
+} | null> {
+  if (!identifier) return null;
+  try {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    const client = getSupabaseClient();
+    let hasSession = false;
+    if (client) {
+      try {
+        const { data: sessionData } = await client.auth.getSession();
+        const token = sessionData?.session?.access_token;
+        if (token) {
+          headers.Authorization = `Bearer ${token}`;
+          hasSession = true;
+        }
+      } catch {
+        // Proceed anonymously if session lookup fails
+      }
+    }
+
+    const res = await fetch(`/api/public/live-queue/${encodeURIComponent(identifier)}`, {
+      method: 'GET',
+      headers,
+    });
+    if (!res.ok) return null;
+    const payload = (await res.json()) as {
+      ok?: boolean;
+      business?: Record<string, unknown> | null;
+      counters?: Record<string, unknown>[];
+      services?: Record<string, unknown>[];
+      tokens?: Record<string, unknown>[];
+      tokensRestricted?: boolean;
+    };
+    if (!payload.ok || !payload.business) return null;
+    if (payload.tokensRestricted && hasSession) {
+      return null;
+    }
+
+    const counters = Array.isArray(payload.counters)
+      ? payload.counters.map(mapCounterRow)
+      : [];
+    const todayTokens = Array.isArray(payload.tokens)
+      ? payload.tokens.map(mapAnonymizedTokenRow)
+      : [];
+    const serviceDurationsById = new Map<string, number | null>();
+    if (Array.isArray(payload.services)) {
+      for (const svc of payload.services) {
+        serviceDurationsById.set(String(svc.id), readServiceDurationMinutes(svc));
+      }
+    }
+
+    return {
+      business: payload.business,
+      counters,
+      serviceDurationsById,
+      todayTokens,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export const publicDisplayService = {
   /**
    * Loads anonymized live queue display state for `/live/:slug` or `/live/id/:id`.
-   * Prefers the privacy-hardened `get_public_live_queue` RPC and falls back to strict
-   * non-PII table queries if the SQL migration has not yet been applied.
+   * Prefers the privacy-hardened `get_public_live_queue` RPC, falls back to the
+   * sanitized server `/api/public/live-queue/:identifier` endpoint, and finally
+   * strict non-PII table queries if needed.
    */
   async getPublicLiveQueue(lookup: {
     slug?: string;
@@ -292,6 +360,22 @@ export const publicDisplayService = {
 
       const rawBusiness = payload.business as Record<string, unknown> | null;
       if (rawBusiness) {
+        if (isOpenStreetMapSourceLike(rawBusiness)) {
+          return {
+            status: 'not_found',
+            business: null,
+            nowServingToken: null,
+            recentlyCalledToken: null,
+            waitingCount: 0,
+            priorityWaitingCount: 0,
+            normalWaitingCount: 0,
+            approxWaitMinutes: null,
+            etaAvailability: 'unavailable',
+            counters: [],
+            updatedAt: nowIso,
+            errorMessage: 'Business live display not found.',
+          };
+        }
         const rawCounters = Array.isArray(payload.counters)
           ? (payload.counters as Record<string, unknown>[]).map(mapCounterRow)
           : [];
@@ -319,6 +403,20 @@ export const publicDisplayService = {
         rpcRes.error?.code === '42883' ||
         (rpcRes.error?.message ?? '').toLowerCase().includes('get_public_live_queue'));
 
+    // 2. Server-side anonymized live-queue API (works reliably even when anon RLS restricts queue_tokens)
+    const lookupIdentifier = cleanSlug ?? cleanId;
+    if (lookupIdentifier) {
+      const apiPayload = await fetchAnonymizedBusinessLiveQueuePayload(lookupIdentifier);
+      if (apiPayload && !isOpenStreetMapSourceLike(apiPayload.business)) {
+        return buildSnapshotFromEntities({
+          businessRow: apiPayload.business,
+          counters: apiPayload.counters,
+          serviceDurationsById: apiPayload.serviceDurationsById,
+          todayTokens: apiPayload.todayTokens,
+        });
+      }
+    }
+
     if (rpcRes.error && !isMissingRpc) {
       return {
         status: 'error',
@@ -336,7 +434,7 @@ export const publicDisplayService = {
       };
     }
 
-    // 2. Fallback path (pre-migration): strictly non-PII reads on public tables
+    // 3. Fallback path (direct non-PII reads on public tables)
     const key = cleanSlug ? 'slug' : 'id';
     const val = (cleanSlug ?? cleanId) as string;
 
@@ -397,6 +495,22 @@ export const publicDisplayService = {
     }
 
     const rawBiz = businessRow as Record<string, unknown>;
+    if (!isLiveQueueEligibleBusiness(rawBiz)) {
+      return {
+        status: 'not_found',
+        business: null,
+        nowServingToken: null,
+        recentlyCalledToken: null,
+        waitingCount: 0,
+        priorityWaitingCount: 0,
+        normalWaitingCount: 0,
+        approxWaitMinutes: null,
+        etaAvailability: 'unavailable',
+        counters: [],
+        updatedAt: nowIso,
+        errorMessage: 'Business not found or inactive.',
+      };
+    }
     const bizId = String(rawBiz.id);
 
     if (rawBiz.public_display_enabled === false) {
@@ -415,13 +529,12 @@ export const publicDisplayService = {
     const [countersRes, servicesRes, tokensRes] = await Promise.all([
       client
         .from('counters')
-        .select('id, business_id, name, counter_number, status, is_active')
+        .select('id, business_id, name, is_active')
         .eq('business_id', bizId)
-        .order('created_at', { ascending: true })
         .limit(30),
       client
         .from('services')
-        .select('id, estimated_duration_min, estimated_duration_minutes, duration_minutes')
+        .select('id, estimated_duration_min')
         .eq('business_id', bizId)
         .eq('is_active', true)
         .limit(50),

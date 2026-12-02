@@ -6,9 +6,10 @@ import {
   RefreshCw,
   Search,
   ShoppingBag,
+  Star,
   Ticket,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { DigitalBillModal, PageHeader, StatusSurface } from '../../components';
 import { useAuth } from '../../contexts/AuthContext';
@@ -25,6 +26,7 @@ import { isPriorityToken } from '../../lib/priority';
 import { TOKEN_STATUS_META } from '../../lib/queue';
 import { isSupabaseConfigured } from '../../lib/supabase';
 import {
+  businessService,
   historyService,
   type BookingHistoryStatusFilter,
   type CustomerBookingHistoryItem,
@@ -39,12 +41,20 @@ type HistoryTab = 'bookings' | 'orders';
 const PAGE_SIZE = 15;
 
 export function MyHistoryPage() {
-  const { user } = useAuth();
+  const { user, profile } = useAuth();
   const { language, t } = useLanguage();
 
   const [activeTab, setActiveTab] = useState<HistoryTab>('bookings');
   const [searchQuery, setSearchQuery] = useState('');
   const [dateRange, setDateRange] = useState<HistoryDateRange>('all');
+
+  // Post-service feedback state for completed bookings
+  const [reviewingTokenId, setReviewingTokenId] = useState<string | null>(null);
+  const [feedbackRating, setFeedbackRating] = useState<number>(5);
+  const [feedbackComment, setFeedbackComment] = useState<string>('');
+  const [isSubmittingFeedback, setIsSubmittingFeedback] = useState(false);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [ratedTokenIds, setRatedTokenIds] = useState<Record<string, boolean>>({});
 
   // Queue booking history state
   const [bookingStatus, setBookingStatus] = useState<BookingHistoryStatusFilter>('all');
@@ -66,6 +76,36 @@ export function MyHistoryPage() {
   const [isLoadingMoreOrders, setIsLoadingMoreOrders] = useState(false);
   const [ordersError, setOrdersError] = useState<string | null>(null);
   const [selectedBill, setSelectedBill] = useState<OrderRecord | null>(null);
+
+  const handleSubmitVisitFeedback = async (
+    event: FormEvent<HTMLFormElement>,
+    tokenId: string,
+    businessId: string
+  ) => {
+    event.preventDefault();
+    if (!user?.id) return;
+    setFeedbackError(null);
+    setIsSubmittingFeedback(true);
+
+    const res = await businessService.submitBusinessReview({
+      businessId,
+      userId: user.id,
+      rating: feedbackRating,
+      comment: feedbackComment,
+      authorName: profile?.full_name ?? null,
+    });
+
+    setIsSubmittingFeedback(false);
+    if (res.error) {
+      setFeedbackError(res.error);
+      return;
+    }
+
+    setRatedTokenIds((prev) => ({ ...prev, [tokenId]: true }));
+    setReviewingTokenId(null);
+    setFeedbackComment('');
+    setFeedbackRating(5);
+  };
 
   const loadBookings = useCallback(
     async (page: number, append: boolean) => {
@@ -545,6 +585,111 @@ export function MyHistoryPage() {
                             </span>{' '}
                             {token.status_reason}
                           </p>
+                        ) : null}
+
+                        {/* Post-Service Feedback & Book Again */}
+                        {!businessUnavailable && (token.status === 'completed' || shopLink) ? (
+                          <div className="pt-2 border-t border-[var(--sq-border-subtle)] space-y-2">
+                            {token.status === 'completed' && ratedTokenIds[token.id] ? (
+                              <p className="text-xs font-semibold text-[var(--sq-success-text)]">
+                                ★ Thank you! Your feedback has been submitted.
+                              </p>
+                            ) : token.status === 'completed' && reviewingTokenId === token.id ? (
+                              <form
+                                onSubmit={(e) =>
+                                  void handleSubmitVisitFeedback(e, token.id, token.business_id)
+                                }
+                                className="space-y-3 rounded-2xl border border-[var(--sq-border)] bg-[var(--sq-surface-soft)] p-3.5"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="text-xs font-bold text-[var(--sq-text-strong)]">
+                                    Rate your visit to {token.business_name}
+                                  </span>
+                                  <div className="flex items-center gap-1" role="radiogroup" aria-label="Visit rating">
+                                    {[1, 2, 3, 4, 5].map((star) => (
+                                      <button
+                                        key={star}
+                                        type="button"
+                                        onClick={() => setFeedbackRating(star)}
+                                        aria-label={`Rate ${star} stars`}
+                                        className="p-0.5 cursor-pointer"
+                                      >
+                                        <Star
+                                          className={`h-4 w-4 ${
+                                            star <= feedbackRating
+                                              ? 'fill-amber-400 text-amber-400'
+                                              : 'text-[var(--sq-text-subtle)]'
+                                          }`}
+                                        />
+                                      </button>
+                                    ))}
+                                    <span className="ml-1 text-xs font-mono font-bold text-[var(--sq-text)]">
+                                      {feedbackRating}/5
+                                    </span>
+                                  </div>
+                                </div>
+                                <textarea
+                                  rows={2}
+                                  maxLength={500}
+                                  value={feedbackComment}
+                                  onChange={(e) => setFeedbackComment(e.target.value)}
+                                  placeholder="Share optional feedback about your wait time or service..."
+                                  className="sq-input w-full px-3 py-2 text-xs"
+                                />
+                                {feedbackError ? (
+                                  <p role="alert" className="text-xs text-[var(--sq-danger-text)]">
+                                    {feedbackError}
+                                  </p>
+                                ) : null}
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="submit"
+                                    disabled={isSubmittingFeedback}
+                                    className="sq-btn-primary inline-flex min-h-[36px] items-center justify-center rounded-xl px-4 py-1.5 text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                                  >
+                                    {isSubmittingFeedback ? 'Submitting...' : 'Submit Feedback'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setReviewingTokenId(null);
+                                      setFeedbackError(null);
+                                    }}
+                                    className="sq-btn-secondary inline-flex min-h-[36px] items-center justify-center rounded-xl px-3 py-1.5 text-xs font-semibold cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              </form>
+                            ) : (
+                              <div className="flex flex-wrap items-center gap-4">
+                                {token.status === 'completed' ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setReviewingTokenId(token.id);
+                                      setFeedbackRating(5);
+                                      setFeedbackComment('');
+                                      setFeedbackError(null);
+                                    }}
+                                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--sq-accent)] hover:underline cursor-pointer"
+                                  >
+                                    <Star className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>Leave Visit Feedback</span>
+                                  </button>
+                                ) : null}
+                                {shopLink ? (
+                                  <Link
+                                    to={shopLink}
+                                    className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--sq-text-muted)] hover:text-[var(--sq-text-strong)] hover:underline"
+                                  >
+                                    <Ticket className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>{t('tokens.bookAgain')}</span>
+                                  </Link>
+                                ) : null}
+                              </div>
+                            )}
+                          </div>
                         ) : null}
                       </article>
                     );

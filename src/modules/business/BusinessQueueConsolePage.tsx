@@ -14,11 +14,13 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { StatusSurface } from '../../components';
+import { isOsmListing } from '../../lib/businessIntelligence';
 import {
   calculateBusinessQueueEtaSummary,
   calculateSmartTokenEta,
   formatCompactEtaDuration,
   formatEstimatedTurnTime,
+  getQueueCrowdLevel,
 } from '../../lib/eta';
 import {
   describeFairSchedulingPolicy,
@@ -314,6 +316,26 @@ export function BusinessQueueConsolePage({
     }
   };
 
+  const handleToggleTemporaryClosure = async () => {
+    if (!business) return;
+    const isCurrentlyClosed = !business.supports_smartq_booking && business.queue_paused;
+    setIsTogglingPause(true);
+    const res = await ownerService.setOperatingStatus(business.id, {
+      queue_paused: !isCurrentlyClosed,
+      booking_enabled: isCurrentlyClosed,
+    });
+    setIsTogglingPause(false);
+
+    if (res.error) {
+      setErrorMessage(res.error);
+      return;
+    }
+
+    if (res.data) {
+      onBusinessUpdated(res.data);
+    }
+  };
+
   const handleSubmitReasonAction = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!pendingReason) return;
@@ -435,22 +457,49 @@ export function BusinessQueueConsolePage({
   const normalWaitingCount = waitingCount - priorityWaitingCount;
 
   const nextTurnClock = formatEstimatedTurnTime(ownerEtaSummary.nextWaitingTurnAt, 'en');
+  const crowdLevel = getQueueCrowdLevel(waitingCount, ownerEtaSummary.availableCountersCount);
+  const isTemporarilyClosed = !business.supports_smartq_booking && business.queue_paused;
+  const isUnverifiedOsm = isOsmListing(business);
 
   return (
     <div className="space-y-6">
+      {isUnverifiedOsm ? (
+        <StatusSurface
+          tone="warning"
+          title="OpenStreetMap Directory Listing — Live Queue Disabled"
+          description="Unverified OpenStreetMap listings are map-only directory entries and cannot accept or process live SmartQ customer tokens."
+        />
+      ) : null}
       {/* One-Handed Mobile Operator Controls Strip */}
       <section className="sq-glass-card p-4 sm:p-5 space-y-4">
-        <dl className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 sm:gap-3.5 text-sm">
+        <dl className="grid grid-cols-2 gap-2.5 sm:grid-cols-5 sm:gap-3.5 text-sm">
+          <div className="sq-pastel-peach rounded-2xl p-3 sm:p-3.5 text-center sm:text-left">
+            <dt className="text-xs font-medium text-[var(--sq-text-muted)]">Now Serving</dt>
+            <dd className="mt-1 text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-[var(--sq-success-text)] truncate">
+              {ownerEtaSummary.nowServingToken ?? 'None'}
+            </dd>
+            <p className="mt-0.5 text-[11px] text-[var(--sq-text-muted)]">
+              {servingCount} active
+            </p>
+          </div>
           <div className="sq-pastel-teal rounded-2xl p-3 sm:p-3.5 text-center sm:text-left">
             <dt className="text-xs font-medium text-[var(--sq-text-muted)]">Waiting</dt>
             <dd className="mt-1 text-2xl font-extrabold font-mono tabular-nums text-[var(--sq-accent)]">
               {waitingCount}
             </dd>
           </div>
-          <div className="sq-pastel-peach rounded-2xl p-3 sm:p-3.5 text-center sm:text-left">
-            <dt className="text-xs font-medium text-[var(--sq-text-muted)]">Serving</dt>
-            <dd className="mt-1 text-2xl font-extrabold font-mono tabular-nums text-[var(--sq-success-text)]">
-              {servingCount}
+          <div className="sq-pastel-ivory rounded-2xl p-3 sm:p-3.5 text-center sm:text-left">
+            <dt className="text-xs font-medium text-[var(--sq-text-muted)]">Crowd Level</dt>
+            <dd
+              className={`mt-1 text-xl sm:text-2xl font-extrabold ${
+                crowdLevel.level === 'quiet'
+                  ? 'text-[var(--sq-success-text)]'
+                  : crowdLevel.level === 'moderate'
+                    ? 'text-[var(--sq-warn-text)]'
+                    : 'text-[var(--sq-danger-text)]'
+              }`}
+            >
+              {crowdLevel.label}
             </dd>
           </div>
           <div className="sq-pastel-lavender rounded-2xl p-3 sm:p-3.5 text-center sm:text-left">
@@ -470,7 +519,7 @@ export function BusinessQueueConsolePage({
               </p>
             ) : null}
           </div>
-          <div className="sq-pastel-blush rounded-2xl p-3 sm:p-3.5 text-center sm:text-left">
+          <div className="sq-pastel-blush rounded-2xl p-3 sm:p-3.5 text-center sm:text-left col-span-2 sm:col-span-1">
             <dt className="text-xs font-medium text-[var(--sq-text-muted)]">Grace Timer</dt>
             <dd className="mt-1 text-2xl font-extrabold font-mono tabular-nums text-[var(--sq-text-strong)]">
               {business.no_show_grace_minutes}m
@@ -513,7 +562,7 @@ export function BusinessQueueConsolePage({
         <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center">
           <button
             type="button"
-            disabled={!nextWaitingToken || busyTokenId !== null}
+            disabled={!nextWaitingToken || busyTokenId !== null || isUnverifiedOsm}
             onClick={() => void handleCallNextFair()}
             className="sq-btn-primary inline-flex min-h-[48px] w-full sm:w-auto flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-sm font-bold disabled:opacity-50 whitespace-nowrap"
           >
@@ -527,12 +576,12 @@ export function BusinessQueueConsolePage({
             </span>
           </button>
 
-          <div className="grid grid-cols-2 gap-2.5 sm:flex sm:items-center">
+          <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
               onClick={() => void handleToggleQueuePause()}
               disabled={isTogglingPause}
-              className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border px-4 py-2 text-xs font-semibold transition-all whitespace-nowrap ${
+              className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border px-4 py-2 text-xs font-semibold transition-all whitespace-nowrap cursor-pointer ${
                 business.queue_paused
                   ? 'border-[var(--sq-success-border)] bg-[var(--sq-success-bg)] text-[var(--sq-success-text)] hover:opacity-90'
                   : 'border-[var(--sq-warn-border)] bg-[var(--sq-warn-bg)] text-[var(--sq-warn-text)] hover:opacity-90'
@@ -553,9 +602,22 @@ export function BusinessQueueConsolePage({
 
             <button
               type="button"
+              onClick={() => void handleToggleTemporaryClosure()}
+              disabled={isTogglingPause}
+              className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border px-4 py-2 text-xs font-semibold transition-all whitespace-nowrap cursor-pointer ${
+                isTemporarilyClosed
+                  ? 'border-[var(--sq-success-border)] bg-[var(--sq-success-bg)] text-[var(--sq-success-text)]'
+                  : 'border-[var(--sq-danger-border)] bg-[var(--sq-danger-bg)] text-[var(--sq-danger-text)]'
+              }`}
+            >
+              <span>{isTemporarilyClosed ? 'Reopen Shop' : 'Temp. Close Shop'}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => void fetchTodayQueue()}
               disabled={isLoading}
-              className="sq-btn-secondary inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold whitespace-nowrap"
+              className="sq-btn-secondary inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold whitespace-nowrap cursor-pointer"
             >
               <RefreshCw
                 className={`h-4 w-4 shrink-0 ${isLoading ? 'animate-spin' : ''}`}

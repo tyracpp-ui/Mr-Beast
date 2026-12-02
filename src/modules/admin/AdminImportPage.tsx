@@ -360,7 +360,7 @@ export function AdminImportPage() {
       if (!abortedMessage || createdCount > 0) {
         await adminService.logBulkImportAudit({
           action: 'bulk_import_bhopal_businesses',
-          targetTable: 'businesses',
+          targetType: 'businesses',
           details: {
             file_name: selectedFileName,
             target_status: targetStatus,
@@ -446,7 +446,7 @@ export function AdminImportPage() {
     if (!abortedMessage || createdCount > 0) {
       await adminService.logBulkImportAudit({
         action: 'bulk_import_bhopal_localities',
-        targetTable: 'localities',
+        targetType: 'localities',
         details: {
           file_name: selectedFileName,
           created: createdCount,

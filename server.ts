@@ -5,6 +5,20 @@ import path from 'path';
 import express, { type Request, type Response } from 'express';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import * as webpushModule from 'web-push';
+import { registerGovernanceRoutes } from './src/server/governanceHandlers.ts';
+import {
+  isLiveQueueEligibleBusiness,
+  isOpenStreetMapSourceLike,
+  normalizeServerImportBusinessRow,
+  serializePublicOsmBusinessServer,
+  serializeSanitizedPublicBusinessServer,
+  type AllowedImportTargetStatus,
+  type NormalizedServerBusinessRow,
+  type SanitizedPublicOsmBusiness,
+  type ServerImportCounterSeed,
+  type ServerImportProductSeed,
+  type ServerImportServiceSeed,
+} from './src/lib/osmSafety.ts';
 
 const webpush =
   (webpushModule as unknown as { default?: typeof webpushModule }).default ?? webpushModule;
@@ -162,6 +176,79 @@ function getDemoConfig() {
   };
 }
 
+function isSafePublicSupabaseKeyServer(candidate: string): boolean {
+  if (!candidate) return false;
+  const lowered = candidate.toLowerCase();
+  if (
+    lowered.includes('your_supabase') ||
+    lowered.includes('my_supabase') ||
+    lowered.includes('your-publishable') ||
+    lowered.includes('your-anon') ||
+    lowered === 'changeme'
+  ) {
+    return false;
+  }
+  if (candidate.startsWith('sb_secret_')) return false;
+  const jwtRole = inspectJwtRole(candidate);
+  if (jwtRole === 'service_role') return false;
+  return true;
+}
+
+function getPublicRuntimeConfig() {
+  const rawUrl = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
+  const rawAnonKey = (
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
+  const rawPublishableKey = (
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    process.env.SUPABASE_PUBLISHABLE_KEY ||
+    ''
+  ).trim();
+  const rawVapidPublicKey = (
+    process.env.VAPID_PUBLIC_KEY ||
+    process.env.VITE_VAPID_PUBLIC_KEY ||
+    ''
+  ).trim();
+
+  let urlValid = false;
+  if (rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      urlValid = parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    } catch {
+      urlValid = false;
+    }
+  }
+
+  const safeAnonKey = isSafePublicSupabaseKeyServer(rawAnonKey) ? rawAnonKey : '';
+  const safePublishableKey = isSafePublicSupabaseKeyServer(rawPublishableKey)
+    ? rawPublishableKey
+    : '';
+  const keyRejected =
+    (Boolean(rawAnonKey) && !safeAnonKey) ||
+    (Boolean(rawPublishableKey) && !safePublishableKey);
+
+  return {
+    supabaseUrl: urlValid ? rawUrl : '',
+    supabaseAnonKey: safeAnonKey,
+    supabasePublishableKey: safePublishableKey,
+    vapidPublicKey: rawVapidPublicKey,
+    diagnostics: {
+      hasUrl: Boolean(rawUrl),
+      urlValid,
+      hasAnonKey: Boolean(safeAnonKey),
+      hasPublishableKey: Boolean(safePublishableKey),
+      keyRejected,
+      supabaseConfigured: Boolean(urlValid && (safeAnonKey || safePublishableKey)),
+      vapidPublicConfigured: Boolean(rawVapidPublicKey),
+    },
+  };
+}
+
 function getSupabaseAdminClient(): SupabaseClient | null {
   const cfg = getPushConfig();
   if (!cfg.supabaseUrl || !cfg.supabaseServiceRoleKey) {
@@ -217,8 +304,12 @@ async function verifyBearerUser(req: Request): Promise<{ id: string; email?: str
 // ============================================================================
 
 const adminImportRateBuckets = new Map<string, RateLimitBucket>();
-const ALLOWED_IMPORT_TARGET_STATUSES = ['unverified', 'pending', 'verified', 'bookable'] as const;
-type AllowedImportTargetStatus = (typeof ALLOWED_IMPORT_TARGET_STATUSES)[number];
+const ALLOWED_IMPORT_TARGET_STATUSES: readonly AllowedImportTargetStatus[] = [
+  'unverified',
+  'pending',
+  'verified',
+  'bookable',
+];
 
 function inspectJwtRole(token: string): string | null {
   const parts = token.split('.');
@@ -450,18 +541,6 @@ async function verifyAdminImportRequest(req: Request): Promise<AdminAuthCheckRes
   };
 }
 
-function isOpenStreetMapSourceServer(row: {
-  data_source?: unknown;
-  verification_status?: unknown;
-  source?: unknown;
-}): boolean {
-  const combined = [row.data_source, row.verification_status, row.source]
-    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-    .join(' ');
-  if (!combined) return false;
-  return /(?:^|[^a-z])osm(?:[^a-z]|$)|openstreetmap|open\s*street\s*map|overpass/i.test(combined);
-}
-
 function isMissingColumnErrorServer(message: string | null | undefined, colName: string): boolean {
   if (!message) return false;
   const lower = message.toLowerCase();
@@ -510,187 +589,6 @@ function buildDupKeyServer(name: string, locality: string | null): string {
     .trim()
     .toLowerCase()
     .replace(/\s+/g, ' ')}`;
-}
-
-interface ServerImportServiceSeed {
-  name: string;
-  estimated_duration_min: number;
-  price: number | null;
-  description: string | null;
-}
-
-interface ServerImportCounterSeed {
-  name: string;
-  counter_number: string | null;
-}
-
-interface ServerImportProductSeed {
-  name: string;
-  price: number;
-  in_stock: boolean;
-}
-
-interface NormalizedServerBusinessRow {
-  rowNumber: number;
-  name: string;
-  slug: string;
-  category: string;
-  subcategory: string | null;
-  address: string | null;
-  locality: string | null;
-  ward: string | null;
-  city: string;
-  lat: number | null;
-  lng: number | null;
-  opening_hours: string | null;
-  public_phone: string | null;
-  verification_status: string | null;
-  data_source: string;
-  effectiveStatus: AllowedImportTargetStatus;
-  booking_enabled: boolean;
-  is_demo: boolean;
-  isOsm: boolean;
-  osmClamped: boolean;
-  services: ServerImportServiceSeed[];
-  counters: ServerImportCounterSeed[];
-  products: ServerImportProductSeed[];
-  invalidReason: string | null;
-}
-
-function normalizeServerBusinessRow(
-  raw: Record<string, unknown>,
-  targetStatus: AllowedImportTargetStatus,
-  index: number
-): NormalizedServerBusinessRow {
-  const rowNumber =
-    typeof raw.rowNumber === 'number' && Number.isFinite(raw.rowNumber)
-      ? Math.floor(raw.rowNumber)
-      : index + 2;
-  const name = toTrimmedStringOrNull(raw.name, 200) ?? '';
-  const category = toTrimmedStringOrNull(raw.category, 80) ?? '';
-  const locality = toTrimmedStringOrNull(raw.locality, 140);
-  const rawSlug = toTrimmedStringOrNull(raw.slug, 120);
-  const slug =
-    slugifyServer(rawSlug || (locality ? `${name}-${locality}` : name)) ||
-    `smartq-business-${rowNumber}`;
-
-  const dataSource =
-    toTrimmedStringOrNull(raw.data_source ?? raw.source, 160) ?? 'bhopal_dataset_import';
-  const rawVerificationStatus = toTrimmedStringOrNull(raw.verification_status, 80);
-  const isOsm = isOpenStreetMapSourceServer({
-    data_source: dataSource,
-    verification_status: rawVerificationStatus,
-    source: raw.source,
-  });
-
-  // Authoritative policy: OpenStreetMap imports are NEVER marked verified or bookable.
-  let effectiveStatus: AllowedImportTargetStatus = targetStatus;
-  let bookingEnabled =
-    typeof raw.booking_enabled === 'boolean'
-      ? raw.booking_enabled
-      : targetStatus === 'bookable';
-  let verificationStatus = rawVerificationStatus;
-  let osmClamped = false;
-
-  if (isOsm) {
-    const requestedVerifiedOrBookable =
-      targetStatus === 'verified' ||
-      targetStatus === 'bookable' ||
-      bookingEnabled === true ||
-      Boolean(
-        rawVerificationStatus &&
-          /^(verified|approved|bookable|active)$/i.test(rawVerificationStatus)
-      );
-
-    effectiveStatus = targetStatus === 'pending' ? 'pending' : 'unverified';
-    bookingEnabled = false;
-    verificationStatus =
-      !rawVerificationStatus ||
-      /^(verified|approved|bookable|active)$/i.test(rawVerificationStatus)
-        ? 'unverified'
-        : rawVerificationStatus;
-    osmClamped = requestedVerifiedOrBookable || effectiveStatus === 'unverified';
-  }
-
-  const lat = toFiniteCoordOrNull(raw.lat, -90, 90);
-  const lng = toFiniteCoordOrNull(raw.lng, -180, 180);
-  const hasValidPair = lat !== null && lng !== null && !(lat === 0 && lng === 0);
-
-  const services: ServerImportServiceSeed[] = Array.isArray(raw.services)
-    ? raw.services
-        .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
-        .map((s) => ({
-          name: toTrimmedStringOrNull(s.name, 140) ?? '',
-          estimated_duration_min: Math.max(
-            1,
-            Math.min(240, Math.round(Number(s.estimated_duration_min) || 10))
-          ),
-          price:
-            s.price !== null && s.price !== undefined && Number.isFinite(Number(s.price))
-              ? Math.max(0, Number(s.price))
-              : null,
-          description: toTrimmedStringOrNull(s.description, 400),
-        }))
-        .filter((s) => s.name.length > 0)
-        .slice(0, 30)
-    : [];
-
-  const counters: ServerImportCounterSeed[] = Array.isArray(raw.counters)
-    ? raw.counters
-        .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
-        .map((c) => ({
-          name: toTrimmedStringOrNull(c.name, 120) ?? '',
-          counter_number: toTrimmedStringOrNull(c.counter_number, 32),
-        }))
-        .filter((c) => c.name.length > 0)
-        .slice(0, 20)
-    : [];
-
-  const products: ServerImportProductSeed[] = Array.isArray(raw.products)
-    ? raw.products
-        .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
-        .map((p) => ({
-          name: toTrimmedStringOrNull(p.name, 140) ?? '',
-          price: Number.isFinite(Number(p.price)) ? Math.max(0, Number(p.price)) : 0,
-          in_stock: typeof p.in_stock === 'boolean' ? p.in_stock : true,
-        }))
-        .filter((p) => p.name.length > 0)
-        .slice(0, 60)
-    : [];
-
-  let invalidReason: string | null = null;
-  if (!name) {
-    invalidReason = 'Missing required field: name';
-  } else if (!category) {
-    invalidReason = 'Missing required field: category';
-  }
-
-  return {
-    rowNumber,
-    name,
-    slug,
-    category,
-    subcategory: toTrimmedStringOrNull(raw.subcategory, 120),
-    address: toTrimmedStringOrNull(raw.address, 400),
-    locality,
-    ward: toTrimmedStringOrNull(raw.ward, 60),
-    city: toTrimmedStringOrNull(raw.city, 100) ?? 'Bhopal',
-    lat: hasValidPair ? lat : null,
-    lng: hasValidPair ? lng : null,
-    opening_hours: toTrimmedStringOrNull(raw.opening_hours, 240),
-    public_phone: toTrimmedStringOrNull(raw.public_phone ?? raw.phone, 40),
-    verification_status: verificationStatus,
-    data_source: dataSource,
-    effectiveStatus,
-    booking_enabled: bookingEnabled,
-    is_demo: Boolean(raw.is_demo),
-    isOsm,
-    osmClamped,
-    services,
-    counters,
-    products,
-    invalidReason,
-  };
 }
 
 async function fetchAllBusinessSignaturesServer(serviceClient: SupabaseClient): Promise<{
@@ -1031,6 +929,38 @@ async function startServer() {
     }
   });
 
+  // Public runtime browser configuration (ONLY public URL + anon/publishable key; NEVER secrets).
+  // Loaded synchronously in index.html before /src/main.tsx so production builds always receive
+  // runtime-injected Supabase environment variables even if not present during `vite build`.
+  app.get('/runtime-config.js', (_req: Request, res: Response) => {
+    const publicCfg = getPublicRuntimeConfig();
+    const safePayload = JSON.stringify({
+      supabaseUrl: publicCfg.supabaseUrl,
+      supabaseAnonKey: publicCfg.supabaseAnonKey,
+      supabasePublishableKey: publicCfg.supabasePublishableKey,
+      vapidPublicKey: publicCfg.vapidPublicKey,
+    })
+      .replace(/</g, '\\u003c')
+      .replace(/>/g, '\\u003e')
+      .replace(/\//g, '\\u002f')
+      .replace(/\u2028/g, '\\u2028')
+      .replace(/\u2029/g, '\\u2029');
+
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    res.send(`window.__SMARTQ_RUNTIME_CONFIG__ = Object.freeze(${safePayload});\n`);
+  });
+
+  // Safe boolean-only public configuration diagnostics endpoint (never returns secret values)
+  app.get('/api/config/public', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const publicCfg = getPublicRuntimeConfig();
+    res.json({
+      ok: true,
+      ...publicCfg.diagnostics,
+    });
+  });
+
   // Read-only localities endpoint: queries public.localities under public anon RLS and degrades cleanly
   // (HTTP 200 with fallback metadata) if the Phase 16A public.localities table has not been created yet.
   let localitiesTableMissingUntil = 0;
@@ -1104,31 +1034,6 @@ async function startServer() {
   //   booking_enabled = false
   // Explicitly excludes owner_id, phone/contact numbers, internal metadata,
   // admin fields, and any non-OSM / pending / rejected records.
-  interface SanitizedPublicOsmBusiness {
-    id: string;
-    slug: string | null;
-    name: string;
-    category: string;
-    subcategory: string | null;
-    description: string | null;
-    address: string | null;
-    locality: string | null;
-    ward: string | null;
-    city: string;
-    lat: number | null;
-    lng: number | null;
-    opening_hours: Record<string, string> | string | null;
-    website: string | null;
-    photos: string[];
-    data_source: 'openstreetmap_overpass';
-    status: 'unverified';
-    verification_status: 'unverified';
-    is_verified: false;
-    booking_enabled: false;
-    is_demo: false;
-    created_at: string | null;
-  }
-
   const OSM_PUBLIC_SELECT_COLUMNS_BASE =
     'id, slug, name, category, subcategory, address, locality, ward, city, lat, lng, data_source, status, booking_enabled, created_at';
   const publicOsmRateBuckets = new Map<string, RateLimitBucket>();
@@ -1139,214 +1044,6 @@ async function startServer() {
     if (!value || value.length > 200) return false;
     // Reject control characters or path traversal attempts; Supabase .eq/.ilike parameterizes safely
     return !/[\u0000-\u001f\u007f\\]/.test(value);
-  }
-
-  function sanitizeHttpUrlServer(value: unknown): string | null {
-    if (typeof value !== 'string') return null;
-    const trimmed = value.trim();
-    if (!trimmed) return null;
-    try {
-      const parsed = new URL(trimmed);
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        return parsed.toString();
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  }
-
-  function extractSafePhotosServer(raw: Record<string, unknown>): string[] {
-    const urls = new Set<string>();
-    const addCandidate = (candidate: unknown) => {
-      const safe = sanitizeHttpUrlServer(candidate);
-      if (safe) urls.add(safe);
-    };
-
-    if (Array.isArray(raw.photos)) {
-      for (const item of raw.photos) {
-        if (typeof item === 'string') {
-          addCandidate(item);
-        } else if (item && typeof item === 'object') {
-          const obj = item as Record<string, unknown>;
-          addCandidate(obj.url ?? obj.src ?? obj.image_url);
-        }
-      }
-    }
-
-    for (const key of ['cover_image_url', 'image_url', 'photo_url', 'logo_url', 'banner_url']) {
-      addCandidate(raw[key]);
-    }
-
-    return Array.from(urls).slice(0, 12);
-  }
-
-  function sanitizeOpeningHoursServer(value: unknown): Record<string, string> | string | null {
-    if (typeof value === 'string' && value.trim().length > 0) {
-      return value.trim().slice(0, 400);
-    }
-    if (value && typeof value === 'object' && !Array.isArray(value)) {
-      const entries: Array<[string, string]> = [];
-      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        if (typeof v === 'string' && v.trim().length > 0) {
-          entries.push([k.slice(0, 40), v.trim().slice(0, 120)]);
-        } else if (v && typeof v === 'object' && !Array.isArray(v)) {
-          const obj = v as Record<string, unknown>;
-          const open = typeof obj.open === 'string' ? obj.open.trim() : '';
-          const close = typeof obj.close === 'string' ? obj.close.trim() : '';
-          if (open && close) {
-            entries.push([k.slice(0, 40), `${open} - ${close}`]);
-          }
-        }
-      }
-      if (entries.length > 0) {
-        return Object.fromEntries(entries);
-      }
-    }
-    return null;
-  }
-
-  function serializePublicOsmBusiness(
-    raw: Record<string, unknown>
-  ): SanitizedPublicOsmBusiness | null {
-    const id = toTrimmedStringOrNull(raw.id, 80);
-    const name = toTrimmedStringOrNull(raw.name, 200);
-    const dataSource = toTrimmedStringOrNull(raw.data_source, 80)?.toLowerCase();
-    const status = toTrimmedStringOrNull(raw.status, 40)?.toLowerCase();
-    const bookingEnabled = raw.booking_enabled === true;
-
-    // Defense-in-depth enforcement: only unverified, non-bookable OSM Overpass records
-    if (
-      !id ||
-      !name ||
-      dataSource !== 'openstreetmap_overpass' ||
-      status !== 'unverified' ||
-      bookingEnabled
-    ) {
-      return null;
-    }
-
-    const lat = toFiniteCoordOrNull(raw.lat, -90, 90);
-    const lng = toFiniteCoordOrNull(raw.lng, -180, 180);
-    const hasCoords = lat !== null && lng !== null && !(lat === 0 && lng === 0);
-
-    return {
-      id,
-      slug: toTrimmedStringOrNull(raw.slug, 140),
-      name,
-      category: toTrimmedStringOrNull(raw.category, 80) ?? 'other',
-      subcategory: toTrimmedStringOrNull(raw.subcategory, 120),
-      description: toTrimmedStringOrNull(raw.description, 1000),
-      address: toTrimmedStringOrNull(raw.address, 300),
-      locality: toTrimmedStringOrNull(raw.locality, 140),
-      ward: toTrimmedStringOrNull(raw.ward, 60),
-      city: toTrimmedStringOrNull(raw.city, 100) ?? 'Bhopal',
-      lat: hasCoords ? lat : null,
-      lng: hasCoords ? lng : null,
-      opening_hours: sanitizeOpeningHoursServer(raw.opening_hours),
-      website: sanitizeHttpUrlServer(raw.website),
-      photos: extractSafePhotosServer(raw),
-      data_source: 'openstreetmap_overpass',
-      status: 'unverified',
-      verification_status: 'unverified',
-      is_verified: false,
-      booking_enabled: false,
-      is_demo: false,
-      created_at: toTrimmedStringOrNull(raw.created_at, 64),
-    };
-  }
-
-  function serializeSanitizedPublicBusiness(
-    raw: Record<string, unknown>
-  ): Record<string, unknown> | null {
-    const id = toTrimmedStringOrNull(raw.id, 80);
-    const name = toTrimmedStringOrNull(raw.name, 200);
-    if (!id || !name) return null;
-
-    const status = toTrimmedStringOrNull(raw.status, 40)?.toLowerCase() ?? null;
-    const dataSource = toTrimmedStringOrNull(raw.data_source, 80);
-    const isOsmUnverified =
-      status === 'unverified' && (dataSource?.toLowerCase() ?? '') === 'openstreetmap_overpass';
-
-    if (isOsmUnverified) {
-      return serializePublicOsmBusiness(raw) as unknown as Record<string, unknown> | null;
-    }
-
-    // Only allow published/verified/bookable/active listings through the public profile API
-    const isPublished =
-      status === 'verified' ||
-      status === 'bookable' ||
-      status === 'active' ||
-      raw.is_verified === true;
-    if (!isPublished) {
-      return null;
-    }
-
-    const lat = toFiniteCoordOrNull(raw.lat ?? raw.latitude, -90, 90);
-    const lng = toFiniteCoordOrNull(raw.lng ?? raw.longitude, -180, 180);
-    const hasCoords = lat !== null && lng !== null && !(lat === 0 && lng === 0);
-
-    // Explicitly whitelist safe public fields — NEVER expose owner_id or internal admin columns
-    return {
-      id,
-      slug: toTrimmedStringOrNull(raw.slug, 140),
-      name,
-      category: toTrimmedStringOrNull(raw.category, 80) ?? 'other',
-      subcategory: toTrimmedStringOrNull(raw.subcategory ?? raw.sub_category, 120),
-      description: toTrimmedStringOrNull(raw.description, 1500),
-      address: toTrimmedStringOrNull(raw.address ?? raw.street_address, 400),
-      locality: toTrimmedStringOrNull(raw.locality ?? raw.area, 140),
-      ward: toTrimmedStringOrNull(raw.ward, 60),
-      city: toTrimmedStringOrNull(raw.city, 100) ?? 'Bhopal',
-      lat: hasCoords ? lat : null,
-      lng: hasCoords ? lng : null,
-      phone: toTrimmedStringOrNull(raw.public_phone ?? raw.phone ?? raw.contact_phone, 40),
-      email: toTrimmedStringOrNull(raw.public_email ?? raw.contact_email ?? raw.email, 160),
-      website: sanitizeHttpUrlServer(raw.website ?? raw.website_url),
-      photos: extractSafePhotosServer(raw),
-      opening_hours: sanitizeOpeningHoursServer(raw.opening_hours),
-      is_verified:
-        typeof raw.is_verified === 'boolean'
-          ? raw.is_verified
-          : status === 'verified' || status === 'bookable',
-      verification_status: toTrimmedStringOrNull(raw.verification_status, 80) ?? status,
-      status,
-      data_source: dataSource,
-      is_demo: Boolean(raw.is_demo),
-      booking_enabled: Boolean(
-        raw.booking_enabled ?? raw.supports_smartq_booking ?? raw.is_booking_enabled ?? false
-      ),
-      queue_paused: Boolean(raw.queue_paused ?? false),
-      no_show_grace_minutes:
-        typeof raw.no_show_grace_minutes === 'number' && Number.isFinite(raw.no_show_grace_minutes)
-          ? raw.no_show_grace_minutes
-          : 5,
-      priority_enabled: typeof raw.priority_enabled === 'boolean' ? raw.priority_enabled : true,
-      priority_ratio:
-        typeof raw.priority_ratio === 'number' && Number.isFinite(raw.priority_ratio)
-          ? raw.priority_ratio
-          : 2,
-      consecutive_priority_served:
-        typeof raw.consecutive_priority_served === 'number' &&
-        Number.isFinite(raw.consecutive_priority_served)
-          ? raw.consecutive_priority_served
-          : 0,
-      public_display_enabled:
-        typeof raw.public_display_enabled === 'boolean' ? raw.public_display_enabled : true,
-      average_rating:
-        typeof raw.average_rating === 'number' && Number.isFinite(raw.average_rating)
-          ? raw.average_rating
-          : null,
-      review_count:
-        typeof raw.review_count === 'number' && Number.isFinite(raw.review_count)
-          ? raw.review_count
-          : 0,
-      active_services_count:
-        typeof raw.active_services_count === 'number' && Number.isFinite(raw.active_services_count)
-          ? raw.active_services_count
-          : 0,
-      created_at: toTrimmedStringOrNull(raw.created_at, 64),
-    };
   }
 
   let cachedOsmDirectory: { expiresAt: number; items: SanitizedPublicOsmBusiness[] } | null = null;
@@ -1374,28 +1071,31 @@ async function startServer() {
           ? `${OSM_PUBLIC_SELECT_COLUMNS_BASE}, description, opening_hours`
           : OSM_PUBLIC_SELECT_COLUMNS_BASE;
 
-        let { data, error } = await serviceClient
+        const initial = await serviceClient
           .from('businesses')
-          .select(selectCols)
-          .eq('data_source', 'openstreetmap_overpass')
+          .select(selectCols as string)
+          .or('data_source.ilike.%osm%,data_source.ilike.%openstreetmap%,data_source.ilike.%overpass%')
           .eq('status', 'unverified')
           .eq('booking_enabled', false)
           .order('name', { ascending: true })
           .order('id', { ascending: true })
           .range(from, from + pageSize - 1);
 
+        let rawData: unknown[] | null = (initial.data as unknown[] | null) ?? null;
+        let error = initial.error;
+
         if (error && useExtendedSelect) {
           useExtendedSelect = false;
           const retry = await serviceClient
             .from('businesses')
             .select(OSM_PUBLIC_SELECT_COLUMNS_BASE)
-            .eq('data_source', 'openstreetmap_overpass')
+            .or('data_source.ilike.%osm%,data_source.ilike.%openstreetmap%,data_source.ilike.%overpass%')
             .eq('status', 'unverified')
             .eq('booking_enabled', false)
             .order('name', { ascending: true })
             .order('id', { ascending: true })
             .range(from, from + pageSize - 1);
-          data = retry.data;
+          rawData = (retry.data as unknown[] | null) ?? null;
           error = retry.error;
         }
 
@@ -1403,9 +1103,9 @@ async function startServer() {
           throw new Error(error.message);
         }
 
-        const rows = (data ?? []) as Record<string, unknown>[];
+        const rows = (rawData ?? []) as Record<string, unknown>[];
         for (const row of rows) {
-          const clean = serializePublicOsmBusiness(row);
+          const clean = serializePublicOsmBusinessServer(row);
           if (clean) collected.push(clean);
         }
 
@@ -1544,7 +1244,7 @@ async function startServer() {
     let query = serviceClient
       .from('businesses')
       .select('*')
-      .eq('data_source', 'openstreetmap_overpass')
+      .or('data_source.ilike.%osm%,data_source.ilike.%openstreetmap%,data_source.ilike.%overpass%')
       .eq('status', 'unverified')
       .eq('booking_enabled', false);
 
@@ -1562,7 +1262,7 @@ async function startServer() {
       return;
     }
 
-    const clean = data ? serializePublicOsmBusiness(data as Record<string, unknown>) : null;
+    const clean = data ? serializePublicOsmBusinessServer(data as Record<string, unknown>) : null;
     if (!clean) {
       res.status(404).json({ ok: false, code: 'NOT_FOUND', business: null });
       return;
@@ -1634,7 +1334,7 @@ async function startServer() {
       }
     }
 
-    const cleanBusiness = rawRow ? serializeSanitizedPublicBusiness(rawRow) : null;
+    const cleanBusiness = rawRow ? serializeSanitizedPublicBusinessServer(rawRow) : null;
     if (!cleanBusiness) {
       res.status(404).json({ ok: false, code: 'NOT_FOUND', business: null });
       return;
@@ -1653,15 +1353,15 @@ async function startServer() {
         .limit(50),
       readClient
         .from('counters')
-        .select('id, business_id, name, counter_number, status, is_active')
+        .select('*')
         .eq('business_id', bizId)
         .eq('is_active', true)
         .limit(30),
       readClient
         .from('reviews')
-        .select('id, business_id, author_name, rating, comment, is_visible, created_at')
+        .select('id, business_id, rating, comment, is_verified_visit, is_hidden, created_at')
         .eq('business_id', bizId)
-        .eq('is_visible', true)
+        .eq('is_hidden', false)
         .order('created_at', { ascending: false })
         .limit(20),
       isVerified
@@ -1675,12 +1375,44 @@ async function startServer() {
         : Promise.resolve({ data: [], error: null }),
     ]);
 
+    const safeCounters = countersRes.error
+      ? []
+      : ((countersRes.data ?? []) as Record<string, unknown>[]).map((c) => ({
+          id: c.id,
+          business_id: c.business_id,
+          name: c.name ?? 'Counter',
+          counter_number: c.counter_number ?? c.code ?? null,
+          status: c.status ?? null,
+          is_active: typeof c.is_active === 'boolean' ? c.is_active : true,
+        }));
+
+    let finalReviews = reviewsRes.error ? [] : (reviewsRes.data ?? []);
+    if (
+      reviewsRes.error &&
+      serviceClient &&
+      cfg.supabaseConfigured &&
+      cfg.supabaseUrl &&
+      cfg.supabaseAnonKey
+    ) {
+      const anonFallback = createFreshSupabaseAuthClient(cfg.supabaseUrl, cfg.supabaseAnonKey);
+      const retry = await anonFallback
+        .from('reviews')
+        .select('id, business_id, rating, comment, is_verified_visit, is_hidden, created_at')
+        .eq('business_id', bizId)
+        .eq('is_hidden', false)
+        .order('created_at', { ascending: false })
+        .limit(20);
+      if (!retry.error && retry.data) {
+        finalReviews = retry.data;
+      }
+    }
+
     res.json({
       ok: true,
       business: cleanBusiness,
       services: servicesRes.error ? [] : (servicesRes.data ?? []),
-      counters: countersRes.error ? [] : (countersRes.data ?? []),
-      reviews: reviewsRes.error ? [] : (reviewsRes.data ?? []),
+      counters: safeCounters,
+      reviews: finalReviews,
       products: productsRes.error ? [] : (productsRes.data ?? []),
     });
   });
@@ -1719,6 +1451,55 @@ async function startServer() {
     }
 
     const isUuid = UUID_REGEX.test(rawIdentifier);
+
+    // 1. Preferred path: narrowly scoped SECURITY DEFINER RPC returning strictly anonymized JSONB
+    const rpcRes = await readClient.rpc('get_public_live_queue', {
+      p_slug: isUuid ? null : rawIdentifier,
+      p_business_id: isUuid ? rawIdentifier : null,
+    });
+    if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
+      const rpcPayload = rpcRes.data as Record<string, unknown>;
+      const rpcStatus = typeof rpcPayload.status === 'string' ? rpcPayload.status : 'not_found';
+      if (rpcStatus === 'not_found') {
+        res.status(404).json({ ok: false, status: 'not_found' });
+        return;
+      }
+      const rpcBiz =
+        rpcPayload.business && typeof rpcPayload.business === 'object'
+          ? (rpcPayload.business as Record<string, unknown>)
+          : null;
+      if (rpcBiz) {
+        if (isOpenStreetMapSourceLike(rpcBiz)) {
+          res.status(404).json({ ok: false, status: 'not_found' });
+          return;
+        }
+        res.json({
+          ok: true,
+          status: rpcStatus,
+          business: {
+            id: rpcBiz.id,
+            slug: rpcBiz.slug ?? null,
+            name: rpcBiz.name ?? 'SmartQ Business',
+            category: rpcBiz.category ?? 'other',
+            locality: rpcBiz.locality ?? null,
+            city: rpcBiz.city ?? 'Bhopal',
+            queue_paused: Boolean(rpcBiz.queue_paused ?? false),
+            booking_enabled: Boolean(rpcBiz.booking_enabled ?? false),
+            public_display_enabled:
+              typeof rpcBiz.public_display_enabled === 'boolean'
+                ? rpcBiz.public_display_enabled
+                : true,
+          },
+          counters: Array.isArray(rpcPayload.counters) ? rpcPayload.counters : [],
+          services: Array.isArray(rpcPayload.services) ? rpcPayload.services : [],
+          tokens: Array.isArray(rpcPayload.tokens) ? rpcPayload.tokens : [],
+          tokensRestricted: false,
+        });
+        return;
+      }
+    }
+
+    // 2. Secured server-side fallback with explicit verified-business, status, and non-PII column filtering
     let bizQuery = readClient.from('businesses').select('*');
     bizQuery = isUuid ? bizQuery.eq('id', rawIdentifier) : bizQuery.ilike('slug', rawIdentifier);
 
@@ -1728,27 +1509,56 @@ async function startServer() {
       return;
     }
 
-    const cleanBiz = rawBiz
-      ? serializeSanitizedPublicBusiness(rawBiz as Record<string, unknown>)
-      : null;
+    if (!rawBiz || !isLiveQueueEligibleBusiness(rawBiz as Record<string, unknown>)) {
+      res.status(404).json({ ok: false, status: 'not_found' });
+      return;
+    }
+
+    const cleanBiz = serializeSanitizedPublicBusinessServer(rawBiz as Record<string, unknown>);
     if (!cleanBiz || cleanBiz.is_verified !== true) {
       res.status(404).json({ ok: false, status: 'not_found' });
       return;
     }
 
-    if (cleanBiz.public_display_enabled === false) {
+    // Minimal zero-PII business payload for public Live Queue TV display
+    // (explicitly omits owner_id, phone, email, address, and internal metadata)
+    const displayBiz = {
+      id: cleanBiz.id,
+      slug: cleanBiz.slug ?? null,
+      name: cleanBiz.name,
+      category: cleanBiz.category ?? 'other',
+      locality: cleanBiz.locality ?? null,
+      city: cleanBiz.city ?? 'Bhopal',
+      queue_paused: Boolean(cleanBiz.queue_paused ?? false),
+      booking_enabled: Boolean(cleanBiz.booking_enabled ?? false),
+      public_display_enabled:
+        typeof cleanBiz.public_display_enabled === 'boolean'
+          ? cleanBiz.public_display_enabled
+          : true,
+      priority_enabled:
+        typeof cleanBiz.priority_enabled === 'boolean' ? cleanBiz.priority_enabled : true,
+      priority_ratio:
+        typeof cleanBiz.priority_ratio === 'number' ? cleanBiz.priority_ratio : 2,
+      consecutive_priority_served:
+        typeof cleanBiz.consecutive_priority_served === 'number'
+          ? cleanBiz.consecutive_priority_served
+          : 0,
+    };
+
+    if (displayBiz.public_display_enabled === false) {
       res.json({
         ok: true,
         status: 'disabled',
-        business: cleanBiz,
+        business: displayBiz,
         counters: [],
         services: [],
         tokens: [],
+        tokensRestricted: false,
       });
       return;
     }
 
-    const bizId = String(cleanBiz.id);
+    const bizId = String(displayBiz.id);
     // Compute today's date in Asia/Kolkata (IST, UTC+5:30) matching Supabase RPC convention
     const nowUtc = new Date();
     const istDate = new Date(nowUtc.getTime() + 5.5 * 60 * 60 * 1000);
@@ -1759,20 +1569,20 @@ async function startServer() {
     const [countersRes, servicesRes, tokensRes] = await Promise.all([
       readClient
         .from('counters')
-        .select('id, business_id, name, counter_number, status, is_active')
+        .select('id, business_id, name, is_active, created_at')
         .eq('business_id', bizId)
         .order('created_at', { ascending: true })
         .limit(30),
       readClient
         .from('services')
-        .select('id, estimated_duration_min, estimated_duration_minutes, duration_minutes')
+        .select('id, estimated_duration_min')
         .eq('business_id', bizId)
         .eq('is_active', true)
         .limit(50),
       readClient
         .from('queue_tokens')
         .select(
-          'id, business_id, service_id, counter_id, token_number, display_token, status, priority, queue_date, called_at, serving_started_at, completed_at, no_show_deadline, created_at'
+          'id, business_id, service_id, counter_id, token_number, status, is_priority, queue_date, called_at, serving_at, completed_at, no_show_deadline, created_at'
         )
         .eq('business_id', bizId)
         .in('status', ['waiting', 'called', 'recalled', 'serving', 'completed'])
@@ -1781,24 +1591,80 @@ async function startServer() {
         .limit(300),
     ]);
 
-    const rawTokens = tokensRes.error
+    const safeCounters = countersRes.error
       ? []
-      : ((tokensRes.data ?? []) as Record<string, unknown>[]).filter((t) => {
-          const qDate = typeof t.queue_date === 'string' ? t.queue_date.slice(0, 10) : null;
-          if (qDate) return qDate === todayIst;
-          const created = typeof t.created_at === 'string' ? Date.parse(t.created_at) : NaN;
-          if (!Number.isFinite(created)) return false;
-          const createdIst = new Date(created + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
-          return createdIst === todayIst;
-        });
+      : ((countersRes.data ?? []) as Record<string, unknown>[]).map((c) => ({
+          id: c.id,
+          business_id: c.business_id,
+          name: c.name ?? 'Counter',
+          is_active: typeof c.is_active === 'boolean' ? c.is_active : true,
+        }));
+
+    let finalTokensRes = tokensRes;
+    if (finalTokensRes.error && cfg.supabaseConfigured && cfg.supabaseUrl && cfg.supabaseAnonKey) {
+      const authHeader = req.headers.authorization || '';
+      const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (bearerToken) {
+        const userClient = createAuthenticatedSupabaseClient(
+          cfg.supabaseUrl,
+          cfg.supabaseAnonKey,
+          bearerToken
+        );
+        const retry = await userClient
+          .from('queue_tokens')
+          .select(
+            'id, business_id, service_id, counter_id, token_number, status, is_priority, queue_date, called_at, serving_at, completed_at, no_show_deadline, created_at'
+          )
+          .eq('business_id', bizId)
+          .in('status', ['waiting', 'called', 'recalled', 'serving', 'completed'])
+          .gte('created_at', sinceIso)
+          .order('created_at', { ascending: false })
+          .limit(300);
+        if (!retry.error) {
+          finalTokensRes = retry;
+        }
+      }
+    }
+
+    const rawTokens = finalTokensRes.error
+      ? []
+      : ((finalTokensRes.data ?? []) as Record<string, unknown>[])
+          .filter((t) => {
+            const qDate = typeof t.queue_date === 'string' ? t.queue_date.slice(0, 10) : null;
+            if (qDate) return qDate === todayIst;
+            const created = typeof t.created_at === 'string' ? Date.parse(t.created_at) : NaN;
+            if (!Number.isFinite(created)) return false;
+            const createdIst = new Date(created + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+            return createdIst === todayIst;
+          })
+          .map((t) => ({
+            id: t.id,
+            business_id: t.business_id,
+            service_id: t.service_id ?? null,
+            counter_id: t.counter_id ?? null,
+            token_number: t.token_number,
+            display_token:
+              typeof t.token_number === 'number' && t.token_number > 0
+                ? `#${t.token_number}`
+                : '#—',
+            status: t.status,
+            priority: t.is_priority === true ? 1 : 0,
+            queue_date: t.queue_date ?? null,
+            called_at: t.called_at ?? null,
+            serving_started_at: t.serving_at ?? null,
+            completed_at: t.completed_at ?? null,
+            no_show_deadline: t.no_show_deadline ?? null,
+            created_at: t.created_at,
+          }));
 
     res.json({
       ok: true,
       status: 'ok',
-      business: cleanBiz,
-      counters: countersRes.error ? [] : (countersRes.data ?? []),
+      business: displayBiz,
+      counters: safeCounters,
       services: servicesRes.error ? [] : (servicesRes.data ?? []),
       tokens: rawTokens,
+      tokensRestricted: Boolean(finalTokensRes.error),
     });
   });
 
@@ -2395,7 +2261,7 @@ async function startServer() {
       : 'unverified';
 
     const normalizedRows = rawRows.map((item: unknown, idx: number) =>
-      normalizeServerBusinessRow(
+      normalizeServerImportBusinessRow(
         item && typeof item === 'object' ? (item as Record<string, unknown>) : {},
         targetStatus,
         idx
@@ -2834,35 +2700,21 @@ async function startServer() {
     }
 
     const action = toTrimmedStringOrNull(req.body?.action, 100) ?? 'bulk_import_bhopal_businesses';
-    const targetTable = toTrimmedStringOrNull(req.body?.targetTable, 60) ?? 'businesses';
+    const targetType =
+      toTrimmedStringOrNull(req.body?.targetType ?? req.body?.targetTable, 60) ?? 'businesses';
+    const targetId = toTrimmedStringOrNull(req.body?.targetId, 120);
     const details =
       req.body?.details && typeof req.body.details === 'object' && !Array.isArray(req.body.details)
         ? (req.body.details as Record<string, unknown>)
         : {};
 
     const primaryRes = await serviceClient.from('admin_logs').insert({
-      admin_id: auth.userId,
+      actor_id: auth.userId,
       action,
-      target_table: targetTable,
-      target_id: null,
+      target_type: targetType,
+      target_id: targetId,
       details,
     });
-
-    if (primaryRes.error && primaryRes.error.message.includes('details')) {
-      const altRes = await serviceClient.from('admin_logs').insert({
-        admin_id: auth.userId,
-        action,
-        target_table: targetTable,
-        target_id: null,
-        metadata: details,
-      });
-      if (altRes.error) {
-        res.status(500).json({ ok: false, error: altRes.error.message.slice(0, 200) });
-        return;
-      }
-      res.json({ ok: true });
-      return;
-    }
 
     if (primaryRes.error) {
       res.status(500).json({ ok: false, error: primaryRes.error.message.slice(0, 200) });
@@ -2870,6 +2722,11 @@ async function startServer() {
     }
 
     res.json({ ok: true });
+  });
+
+  registerGovernanceRoutes(app, {
+    verifyAuthenticatedRole,
+    getServiceClient: createServiceRoleSupabaseClient,
   });
 
   if (!IS_PRODUCTION) {
@@ -2882,8 +2739,9 @@ async function startServer() {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir));
+      app.use(express.static(distDir, { index: false }));
       app.get('*', (_req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
         res.sendFile(path.join(distDir, 'index.html'));
       });
     }

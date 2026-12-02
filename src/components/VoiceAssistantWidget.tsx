@@ -1,7 +1,10 @@
 import {
   CheckCircle2,
+  Crosshair,
+  MapPin,
   Mic,
   MicOff,
+  RotateCcw,
   Send,
   Volume2,
   VolumeX,
@@ -19,6 +22,11 @@ import {
   getLocalizedTokenStatusLabel,
   type SupportedLanguage,
 } from '../lib/i18n';
+import {
+  getBrowserPermissionStatus,
+  isPermissionPolicyBlocked,
+  isRunningInIframe,
+} from '../lib/location';
 import { canCustomerCancelToken, isActiveTokenStatus } from '../lib/queue';
 import type { RankedBusinessItem } from '../lib/ranking';
 import { isSupabaseConfigured } from '../lib/supabase';
@@ -65,8 +73,17 @@ function makeId(): string {
 }
 
 export function VoiceAssistantWidget() {
-  const { isAuthenticated, user } = useAuth();
-  const { location } = useLocationContext();
+  const { isAuthenticated, user, role } = useAuth();
+  const {
+    location,
+    localities,
+    isDetectingGps,
+    gpsError,
+    gpsPermissionState,
+    selectLocality,
+    detectGpsLocation,
+    clearGpsError,
+  } = useLocationContext();
   const { language, speechLocale, t } = useLanguage();
   const navigate = useNavigate();
 
@@ -77,10 +94,14 @@ export function VoiceAssistantWidget() {
   const [isListening, setIsListening] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [voiceOutputEnabled, setVoiceOutputEnabled] = useState(true);
-  const [micPermissionDenied, setMicPermissionDenied] = useState(false);
+  const [micStatus, setMicStatus] = useState<
+    'idle' | 'listening' | 'denied' | 'iframe_restricted' | 'no_speech' | 'error' | 'unsupported'
+  >(() => (isSpeechRecognitionSupported() ? 'idle' : 'unsupported'));
+  const [micFeedback, setMicFeedback] = useState<string | null>(null);
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
 
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const isManualStopRef = useRef(false);
   const lastDiscoveredRef = useRef<RankedBusinessItem[]>([]);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -104,9 +125,37 @@ export function VoiceAssistantWidget() {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, pendingConfirmation, isProcessing]);
 
+  // Passively clear stale denied state if user re-enables microphone in browser settings
+  useEffect(() => {
+    if (!micSupported) return;
+    let active = true;
+    let statusRef: PermissionStatus | null = null;
+
+    const handleChange = () => {
+      if (!active || !statusRef) return;
+      if (statusRef.state === 'granted' || statusRef.state === 'prompt') {
+        setMicStatus((prev) => (prev === 'denied' || prev === 'iframe_restricted' ? 'idle' : prev));
+        setMicFeedback(null);
+      }
+    };
+
+    void getBrowserPermissionStatus('microphone').then((status) => {
+      if (!active || !status) return;
+      statusRef = status;
+      status.addEventListener?.('change', handleChange);
+    });
+
+    return () => {
+      active = false;
+      statusRef?.removeEventListener?.('change', handleChange);
+    };
+  }, [micSupported]);
+
   useEffect(() => {
     return () => {
+      isManualStopRef.current = true;
       recognitionRef.current?.abort();
+      recognitionRef.current = null;
       stopAssistantSpeech();
     };
   }, []);
@@ -142,6 +191,19 @@ export function VoiceAssistantWidget() {
                 ? 'टोकन बुक करने के लिए पहले साइन इन करें।'
                 : 'Please sign in first to book a digital queue token.',
             requiresSignIn: true,
+          },
+          replyLang
+        );
+        return;
+      }
+
+      if (role !== 'customer') {
+        pushAssistantReply(
+          {
+            text:
+              replyLang === 'hi'
+                ? 'टोकन केवल कस्टमर अकाउंट से बुक किए जा सकते हैं।'
+                : 'Queue tokens can only be booked with a customer account.',
           },
           replyLang
         );
@@ -188,7 +250,7 @@ export function VoiceAssistantWidget() {
 
       pushAssistantReply({ text: promptText }, replyLang);
     },
-    [isAuthenticated, user?.id, pushAssistantReply]
+    [isAuthenticated, user?.id, role, pushAssistantReply]
   );
 
   const executePendingConfirmation = useCallback(
@@ -337,6 +399,21 @@ export function VoiceAssistantWidget() {
         return;
       }
 
+      // Handle conversational greetings & help requests reliably without triggering empty DB lookups
+      const lowerTrimmed = trimmed.toLowerCase();
+      if (
+        /^(hi|hello|hey|namaste|namaskar|help|what can you do|guide|नमस्ते|मदद|सहायता)[!.?\s]*$/i.test(
+          lowerTrimmed
+        )
+      ) {
+        const helpText =
+          replyLang === 'hi'
+            ? 'नमस्ते! मैं भोपाल में नज़दीकी क्लिनिक, सैलून, बैंक या सरकारी केंद्र खोजने, आपका लाइव टोकन स्टेटस दिखाने, या टोकन बुक/रद्द करने में मदद कर सकता हूँ। नीचे कोई भी बटन दबाएँ या लिखें।'
+            : 'Hello! I can help you find nearby clinics, hospitals, salons, or banks in Bhopal, check your live token & ETA, or book/cancel a queue token. Try "Nearby hospital" or "My token status".';
+        pushAssistantReply({ text: helpText }, replyLang);
+        return;
+      }
+
       if (!isSupabaseConfigured) {
         pushAssistantReply({ text: t('voice.supabaseNotConnected') }, replyLang);
         return;
@@ -448,7 +525,13 @@ export function VoiceAssistantWidget() {
 
       // Book token OR Discover businesses via live Supabase search
       setIsProcessing(true);
-      const searchQuery = intent.category && intent.query.length <= 2 ? '' : intent.query;
+      const isPureCategoryWord =
+        Boolean(intent.category) &&
+        /^(hospital|hospitals|clinic|clinics|doctor|medical|pharmacy|salon|saloon|barber|parlour|parlor|spa|grocery|kirana|store|mart|shop|food|restaurant|cafe|bakery|bank|atm|garage|mechanic|utility|government|coaching|school|plumber|electrician|अस्पताल|क्लिनिक|सैलून|नाई|किराना|बैंक|रेस्टोरेंट)$/i.test(
+          intent.query.trim()
+        );
+      const searchQuery =
+        intent.category && (intent.query.length <= 2 || isPureCategoryWord) ? '' : intent.query;
       const searchRes = await businessService.searchBusinesses({
         query: searchQuery || undefined,
         category: intent.category,
@@ -537,53 +620,137 @@ export function VoiceAssistantWidget() {
   );
 
   const handleToggleMic = () => {
-    if (!micSupported) return;
+    if (!micSupported) {
+      setMicStatus('unsupported');
+      setMicFeedback(t('voice.micUnsupported'));
+      return;
+    }
 
     if (isListening) {
       recognitionRef.current?.stop();
       setIsListening(false);
+      setMicStatus('idle');
+      return;
+    }
+
+    if (typeof window !== 'undefined' && window.isSecureContext === false) {
+      setMicStatus('error');
+      setMicFeedback(
+        'Microphone access requires a secure HTTPS connection. You can still type your request or use the quick buttons below.'
+      );
+      return;
+    }
+
+    if (isPermissionPolicyBlocked('microphone')) {
+      setMicStatus('iframe_restricted');
+      setMicFeedback(
+        'Microphone access is restricted inside this embedded preview frame. Open SmartQ directly in a browser tab and allow Microphone in browser settings, or type your request below.'
+      );
       return;
     }
 
     stopAssistantSpeech();
-    setMicPermissionDenied(false);
+    setMicFeedback(null);
+
+    // Cleanly release any previous recognition instance before creating a fresh one
+    if (recognitionRef.current) {
+      isManualStopRef.current = true;
+      try {
+        recognitionRef.current.abort();
+      } catch {
+        // Ignore stale abort errors
+      }
+      recognitionRef.current = null;
+    }
 
     const recognition = createSpeechRecognitionInstance(speechLocale);
-    if (!recognition) return;
+    if (!recognition) {
+      setMicStatus('unsupported');
+      setMicFeedback(t('voice.micUnsupported'));
+      return;
+    }
 
+    isManualStopRef.current = false;
     recognitionRef.current = recognition;
     let finalTranscript = '';
 
     recognition.onstart = () => {
       setIsListening(true);
+      setMicStatus('listening');
+      setMicFeedback(null);
       setInterimTranscript('');
     };
 
     recognition.onresult = (event) => {
+      let rebuiltFinal = '';
       let interim = '';
       for (let i = 0; i < event.results.length; i += 1) {
         const res = event.results[i];
         const text = res[0]?.transcript ?? '';
         if (res.isFinal) {
-          finalTranscript += `${text} `;
+          rebuiltFinal += `${text} `;
         } else {
           interim += text;
         }
       }
-      setInterimTranscript((finalTranscript + interim).trim());
+      finalTranscript = rebuiltFinal.trim();
+      setInterimTranscript(`${finalTranscript} ${interim}`.trim());
     };
 
     recognition.onerror = (event) => {
       setIsListening(false);
+      if (event.error === 'aborted') {
+        if (isManualStopRef.current) {
+          isManualStopRef.current = false;
+          setMicStatus('idle');
+          return;
+        }
+        setMicStatus('error');
+        setMicFeedback(
+          'Voice input was interrupted. Tap Retry Mic to try again, or type your request below.'
+        );
+        return;
+      }
+
       if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-        setMicPermissionDenied(true);
+        const inFrame = isRunningInIframe();
+        setMicStatus(inFrame ? 'iframe_restricted' : 'denied');
+        setMicFeedback(
+          inFrame
+            ? 'Microphone permission was denied or restricted by the preview frame. Enable Microphone in your browser site settings (or open SmartQ outside the preview frame) and tap Retry, or type your request below.'
+            : 'Microphone permission was denied. Enable Microphone for this site in your browser settings and tap Retry, or type your request and use quick buttons below.'
+        );
+      } else if (event.error === 'no-speech') {
+        setMicStatus('no_speech');
+        setMicFeedback('No speech detected. Tap Retry Mic to speak again, or type your message below.');
+      } else if (event.error === 'audio-capture') {
+        setMicStatus('error');
+        setMicFeedback(
+          'No microphone was found on this device. Connect a mic and tap Retry, or type your request below.'
+        );
+      } else if (event.error === 'network') {
+        setMicStatus('error');
+        setMicFeedback(
+          'Speech recognition service could not connect right now. Tap Retry or type your request below.'
+        );
+      } else {
+        setMicStatus('error');
+        setMicFeedback(
+          'Voice input was interrupted. Tap Retry Mic or type your request below.'
+        );
       }
     };
 
     recognition.onend = () => {
+      const wasManualAbort = isManualStopRef.current;
+      isManualStopRef.current = false;
+      if (recognitionRef.current === recognition) {
+        recognitionRef.current = null;
+      }
       setIsListening(false);
+      setMicStatus((prev) => (prev === 'listening' ? 'idle' : prev));
       const spoken = finalTranscript.trim();
-      if (spoken) {
+      if (spoken && !wasManualAbort) {
         void handleUserUtterance(spoken);
       }
     };
@@ -591,7 +758,12 @@ export function VoiceAssistantWidget() {
     try {
       recognition.start();
     } catch {
+      recognitionRef.current = null;
       setIsListening(false);
+      setMicStatus('error');
+      setMicFeedback(
+        'Unable to start the microphone right now. Tap Retry Mic or type your request below.'
+      );
     }
   };
 
@@ -695,7 +867,9 @@ export function VoiceAssistantWidget() {
                 <button
                   type="button"
                   onClick={() => {
+                    isManualStopRef.current = true;
                     recognitionRef.current?.abort();
+                    recognitionRef.current = null;
                     stopAssistantSpeech();
                     setIsListening(false);
                     setIsOpen(false);
@@ -708,14 +882,110 @@ export function VoiceAssistantWidget() {
               </div>
             </div>
 
+            {/* Active Location + Manual Bhopal Area Fallback + GPS Trigger Strip */}
+            <div className="border-b border-[var(--sq-border-subtle)] bg-[var(--sq-surface-soft)] px-4 py-2 flex items-center justify-between gap-2 text-xs shrink-0">
+              <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                <MapPin className="h-3.5 w-3.5 text-[var(--sq-accent)] shrink-0" aria-hidden="true" />
+                <label htmlFor="voice-bhopal-locality-select" className="sr-only">
+                  Select Bhopal area manually
+                </label>
+                <select
+                  id="voice-bhopal-locality-select"
+                  value={location.localityId ?? ''}
+                  onChange={(e) => {
+                    if (e.target.value) {
+                      selectLocality(e.target.value);
+                    }
+                  }}
+                  className="min-w-0 max-w-full truncate rounded-lg border border-[var(--sq-border)] bg-[var(--sq-surface)] px-2 py-1 text-xs font-medium text-[var(--sq-text-strong)]"
+                >
+                  {location.source !== 'locality' ? (
+                    <option value="" disabled>
+                      {location.label}
+                    </option>
+                  ) : null}
+                  {localities.map((loc) => (
+                    <option key={loc.id} value={loc.id}>
+                      {loc.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button
+                type="button"
+                onClick={() => void detectGpsLocation()}
+                disabled={isDetectingGps}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--sq-border)] bg-[var(--sq-surface)] px-2.5 py-1 text-[11px] font-semibold text-[var(--sq-accent)] hover:text-[var(--sq-text-strong)] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Crosshair className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>{isDetectingGps ? 'Locating...' : 'Use GPS'}</span>
+              </button>
+            </div>
+
+            {gpsError ? (
+              <div
+                role="alert"
+                className="border-b border-[var(--sq-warn-border)] bg-[var(--sq-warn-bg)] px-4 py-2 text-xs text-[var(--sq-warn-text)] shrink-0 space-y-1.5"
+              >
+                <p className="leading-relaxed">{gpsError}</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  {gpsPermissionState !== 'unsupported' ? (
+                    <button
+                      type="button"
+                      onClick={() => void detectGpsLocation()}
+                      disabled={isDetectingGps}
+                      className="inline-flex items-center gap-1 rounded-md border border-[var(--sq-warn-border)] bg-[var(--sq-surface)] px-2 py-0.5 text-[11px] font-semibold text-[var(--sq-text-strong)] hover:border-[var(--sq-accent)] disabled:opacity-60 cursor-pointer"
+                    >
+                      <RotateCcw className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      <span>{isDetectingGps ? 'Retrying...' : 'Retry GPS'}</span>
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={clearGpsError}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold underline underline-offset-2 cursor-pointer"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
             {/* Browser Mic Compatibility / Permission Fallback Notice */}
             {!micSupported ? (
               <div className="border-b border-[var(--sq-warn-border)] bg-[var(--sq-warn-bg)] px-4 py-2.5 text-xs text-[var(--sq-warn-text)] shrink-0">
                 {t('voice.micUnsupported')}
               </div>
-            ) : micPermissionDenied ? (
-              <div className="border-b border-[var(--sq-warn-border)] bg-[var(--sq-warn-bg)] px-4 py-2.5 text-xs text-[var(--sq-warn-text)] shrink-0">
-                {t('voice.micDenied')}
+            ) : micStatus === 'denied' ||
+              micStatus === 'iframe_restricted' ||
+              micStatus === 'no_speech' ||
+              micStatus === 'error' ? (
+              <div
+                role="alert"
+                className="border-b border-[var(--sq-warn-border)] bg-[var(--sq-warn-bg)] px-4 py-2.5 text-xs text-[var(--sq-warn-text)] shrink-0 space-y-1.5"
+              >
+                <p className="leading-relaxed">{micFeedback ?? t('voice.micDenied')}</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleToggleMic}
+                    disabled={isProcessing}
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--sq-warn-border)] bg-[var(--sq-surface)] px-2 py-0.5 text-[11px] font-semibold text-[var(--sq-text-strong)] hover:border-[var(--sq-accent)] disabled:opacity-60 cursor-pointer"
+                  >
+                    <RotateCcw className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    <span>Retry Mic</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMicStatus('idle');
+                      setMicFeedback(null);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold underline underline-offset-2 cursor-pointer"
+                  >
+                    Dismiss
+                  </button>
+                </div>
               </div>
             ) : null}
 

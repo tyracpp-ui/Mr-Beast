@@ -1,11 +1,13 @@
-import { ListOrdered, QrCode, Settings, ShoppingBag } from 'lucide-react';
+import { BarChart3, LayoutDashboard, ListOrdered, QrCode, Settings, ShoppingBag } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { NavLink, Navigate, Route, Routes } from 'react-router-dom';
 import { PageHeader, StatusSurface } from '../../components';
 import { useAuth } from '../../contexts/AuthContext';
 import { isSupabaseConfigured } from '../../lib/supabase';
 import { ownerService, type BusinessDiscoveryItem } from '../../services';
+import { BusinessAnalyticsPage } from './BusinessAnalyticsPage';
 import { BusinessOrdersPage } from './BusinessOrdersPage';
+import { BusinessOverviewPage } from './BusinessOverviewPage';
 import { BusinessQrPosterPage } from './BusinessQrPosterPage';
 import { BusinessQueueConsolePage } from './BusinessQueueConsolePage';
 import { BusinessSetupPage } from './BusinessSetupPage';
@@ -65,8 +67,10 @@ export function BusinessModule() {
   };
 
   const tabs = [
+    { to: '/business/overview', label: 'Overview', icon: LayoutDashboard },
     { to: '/business/queue', label: 'Live Queue', icon: ListOrdered },
     { to: '/business/orders', label: 'Orders & Products', icon: ShoppingBag },
+    { to: '/business/analytics', label: 'Analytics', icon: BarChart3 },
     { to: '/business/setup', label: 'Setup & Profile', icon: Settings },
     { to: '/business/qr', label: 'Shop QR & Poster', icon: QrCode },
   ];
@@ -149,10 +153,14 @@ export function BusinessModule() {
             index
             element={
               <Navigate
-                to={activeBusiness ? '/business/queue' : '/business/setup'}
+                to={activeBusiness ? '/business/overview' : '/business/setup'}
                 replace
               />
             }
+          />
+          <Route
+            path="overview"
+            element={<BusinessOverviewPage business={activeBusiness} />}
           />
           <Route
             path="queue"
@@ -168,6 +176,10 @@ export function BusinessModule() {
             element={<BusinessOrdersPage business={activeBusiness} />}
           />
           <Route
+            path="analytics"
+            element={<BusinessAnalyticsPage business={activeBusiness} />}
+          />
+          <Route
             path="setup"
             element={
               <BusinessSetupPage
@@ -180,7 +192,7 @@ export function BusinessModule() {
             path="qr"
             element={<BusinessQrPosterPage business={activeBusiness} />}
           />
-          <Route path="*" element={<Navigate to="/business/queue" replace />} />
+          <Route path="*" element={<Navigate to="/business/overview" replace />} />
         </Routes>
       )}
     </div>

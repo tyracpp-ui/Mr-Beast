@@ -13,7 +13,7 @@ import { Link, useParams } from 'react-router-dom';
 import { StatusSurface } from '../../components';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { formatCategoryLabel } from '../../lib/categories';
-import { formatCompactEtaDuration } from '../../lib/eta';
+import { formatCompactEtaDuration, getQueueCrowdLevel } from '../../lib/eta';
 import { isSupabaseConfigured } from '../../lib/supabase';
 import {
   publicDisplayService,
@@ -260,6 +260,9 @@ export function PublicLiveDisplayPage() {
     { hour: 'numeric', minute: '2-digit', second: '2-digit' }
   );
 
+  const openCountersCount = snapshot.counters.filter((c) => c.is_available).length;
+  const crowdLevel = getQueueCrowdLevel(snapshot.waitingCount, openCountersCount);
+
   return (
     <div className="space-y-6">
       {/* Top Display Header Bar */}
@@ -375,14 +378,20 @@ export function PublicLiveDisplayPage() {
           <p className="text-xs sm:text-sm font-bold uppercase tracking-wider text-[var(--sq-gold)]">
             {t('liveDisplay.nowServing')}
           </p>
-          <p className="mt-3 text-6xl sm:text-7xl font-extrabold font-mono tabular-nums tracking-tight leading-none text-[var(--sq-cta-text)]">
-            {snapshot.nowServingToken ?? '—'}
+          <p
+            className={`mt-3 font-extrabold tracking-tight leading-none text-[var(--sq-cta-text)] ${
+              snapshot.nowServingToken
+                ? 'text-6xl sm:text-7xl font-mono tabular-nums'
+                : 'text-2xl sm:text-3xl'
+            }`}
+          >
+            {snapshot.nowServingToken ?? 'No token serving'}
           </p>
-          {!snapshot.nowServingToken ? (
-            <p className="mt-3 text-xs text-[var(--sq-cta-muted)]">
-              {t('liveDisplay.noTokenActive')}
-            </p>
-          ) : null}
+          <p className="mt-3 text-xs text-[var(--sq-cta-muted)]">
+            {snapshot.nowServingToken
+              ? 'Currently active at the service counter.'
+              : t('liveDisplay.noTokenActive')}
+          </p>
         </div>
 
         <div className="sq-glass-card p-6 sm:p-8 flex flex-col justify-between min-h-[180px] border-[var(--sq-gold-border)]">
@@ -400,8 +409,8 @@ export function PublicLiveDisplayPage() {
         </div>
       </section>
 
-      {/* Queue Volume & Approximate Wait Metrics */}
-      <dl className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+      {/* Queue Volume, Crowd Level & Approximate Wait Metrics */}
+      <dl className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <div className="sq-glass-card p-5 flex items-center justify-between gap-4">
           <div className="space-y-1">
             <dt className="text-xs font-semibold text-[var(--sq-text-subtle)] flex items-center gap-1.5">
@@ -417,6 +426,24 @@ export function PublicLiveDisplayPage() {
                 {snapshot.normalWaitingCount}
               </p>
             ) : null}
+          </div>
+        </div>
+
+        <div className="sq-glass-card p-5 flex items-center justify-between gap-4">
+          <div className="space-y-1">
+            <dt className="text-xs font-semibold text-[var(--sq-text-subtle)]">Crowd Level</dt>
+            <dd
+              className={`text-2xl sm:text-3xl font-extrabold ${
+                crowdLevel.level === 'quiet'
+                  ? 'text-[var(--sq-success-text)]'
+                  : crowdLevel.level === 'moderate'
+                    ? 'text-[var(--sq-warn-text)]'
+                    : 'text-[var(--sq-danger-text)]'
+              }`}
+            >
+              {crowdLevel.label}
+            </dd>
+            <p className="text-xs text-[var(--sq-text-subtle)]">{crowdLevel.description}</p>
           </div>
         </div>
 

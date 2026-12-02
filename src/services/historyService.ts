@@ -150,7 +150,7 @@ export const historyService = {
         ? client.from('services').select('id, name').in('id', serviceIds)
         : Promise.resolve({ data: [], error: null }),
       counterIds.length > 0
-        ? client.from('counters').select('id, name, counter_number').in('id', counterIds)
+        ? client.from('counters').select('*').in('id', counterIds)
         : Promise.resolve({ data: [], error: null }),
     ]);
 

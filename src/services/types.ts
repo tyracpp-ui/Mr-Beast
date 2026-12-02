@@ -119,6 +119,7 @@ export interface BusinessDiscoveryItem {
   average_rating: number | null;
   review_count: number;
   active_services_count: number;
+  active_counters_count?: number;
   created_at: string | null;
 }
 
@@ -211,18 +212,20 @@ export interface OrderRecord {
   payment_method: string;
   payment_status: PaymentStatus;
   created_at: string;
-  // Client-enriched display fields resolved from public.businesses (not columns on public.orders)
+  // Client-enriched display fields resolved from public.businesses / owner API
   business_name?: string | null;
   business_slug?: string | null;
   business_address?: string | null;
   business_phone?: string | null;
+  customer_name?: string | null;
+  customer_email_masked?: string | null;
 }
 
 export interface AdminLogRecord {
   id: string;
-  admin_id: string | null;
+  actor_id: string | null;
   action: string;
-  target_table: string | null;
+  target_type: string | null;
   target_id: string | null;
   details: Record<string, unknown> | null;
   created_at: string;
@@ -294,6 +297,8 @@ export interface QueueTokenRecord {
   service_name?: string | null;
   service_duration_minutes?: number | null;
   counter_name?: string | null;
+  customer_name?: string | null;
+  customer_email_masked?: string | null;
 }
 
 export type EtaAvailability =
@@ -500,4 +505,98 @@ export interface PushDeliveryResult {
   skippedReason?: string;
   error?: string;
 }
+
+export interface BusinessDashboardSummary {
+  windowDays: number;
+  totalCustomers: number;
+  todayBookings: number;
+  activeQueueTokens: number;
+  completedVisits: number;
+  cancelledBookings: number;
+  noShows: number;
+  totalOrders: number;
+  paidOrderCount: number;
+  paidRevenue: number;
+}
+
+export interface BusinessServiceBreakdownItem {
+  serviceId: string;
+  serviceName: string;
+  totalTokens: number;
+  completedTokens: number;
+  activeTokens: number;
+}
+
+export interface BusinessCounterBreakdownItem {
+  counterId: string;
+  counterName: string;
+  isActive: boolean;
+  operatorId?: string | null;
+  totalTokens: number;
+  completedTokens: number;
+  activeTokens: number;
+}
+
+export interface BusinessDashboardPayload {
+  summary: BusinessDashboardSummary;
+  isOsmUnverified: boolean;
+  recentTokens: QueueTokenRecord[];
+  recentOrders: OrderRecord[];
+  serviceBreakdown: BusinessServiceBreakdownItem[];
+  counterBreakdown: BusinessCounterBreakdownItem[];
+}
+
+export interface BusinessCustomerRecord {
+  customerId: string;
+  fullName: string;
+  maskedEmail: string | null;
+  totalTokens: number;
+  completedVisits: number;
+  cancelledTokens: number;
+  noShows: number;
+  totalOrders: number;
+  totalPaidSpend: number;
+  lastActivityAt: string | null;
+}
+
+export interface BusinessVerificationReadiness {
+  canApprove: boolean;
+  isOsmSource: boolean;
+  hasOwner: boolean;
+  hasActiveService: boolean;
+  hasActiveCounter: boolean;
+  blockingReasons: string[];
+}
+
+export interface AdminUserSummary {
+  id: string;
+  fullName: string;
+  email: string;
+  role: UserRole;
+  isDemo: boolean;
+  createdAt: string;
+}
+
+export interface AdminLiveQueueSummary {
+  businessId: string;
+  businessName: string;
+  activeCount: number;
+  completedToday: number;
+}
+
+export interface AdminAbuseSignal {
+  subjectType: 'customer' | 'business';
+  subjectId: string;
+  subjectName: string;
+  reason: string;
+  severity: 'medium' | 'high';
+}
+
+export interface AdminPlatformOverview {
+  osmListingsCount: number;
+  users: AdminUserSummary[];
+  liveQueueMonitor: AdminLiveQueueSummary[];
+  abuseSignals: AdminAbuseSignal[];
+}
+
 

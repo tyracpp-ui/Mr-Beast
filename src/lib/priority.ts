@@ -1,4 +1,4 @@
-import type { PriorityPolicyConfig, QueueTokenRecord } from '../services/types';
+import type { PriorityPolicyConfig, QueueTokenRecord } from '../services/types.ts';
 
 export const NORMAL_PRIORITY_LEVEL = 0;
 export const SENIOR_PRIORITY_LEVEL = 1;

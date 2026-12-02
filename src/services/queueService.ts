@@ -7,10 +7,12 @@ import {
 } from '../lib/priority';
 import {
   ACTIVE_TOKEN_STATUSES,
+  getIstStartOfTodayIso,
   getTodayIsoDate,
   isActiveTokenStatus,
   parseTokenQrInput,
 } from '../lib/queue';
+import { isBookableBusinessRow, isOpenStreetMapSourceLike } from '../lib/osmSafety';
 import { getSupabaseClient, sanitizeSupabaseError } from '../lib/supabase';
 import type {
   BusinessCounterItem,
@@ -60,6 +62,17 @@ function normalizeStatus(value: unknown): QueueTokenStatus {
   return 'waiting';
 }
 
+function isRpcMissingError(error: { code?: string; message?: string }): boolean {
+  const code = (error.code ?? '').toUpperCase();
+  const message = (error.message ?? '').toLowerCase();
+  return (
+    code === 'PGRST202' ||
+    code === '42883' ||
+    message.includes('could not find the function') ||
+    message.includes('does not exist')
+  );
+}
+
 export function readServiceDurationMinutes(raw: Record<string, unknown>): number | null {
   const value = toNumberOrNull(
     raw.estimated_duration_min ??
@@ -96,14 +109,19 @@ export function mapTokenRow(raw: Record<string, unknown>): QueueTokenRecord {
     token_number: tokenNumber,
     display_token: displayToken,
     status: normalizeStatus(raw.status),
-    priority: toNumber(raw.priority, 0),
+    priority:
+      typeof raw.is_priority === 'boolean'
+        ? raw.is_priority
+          ? SENIOR_PRIORITY_LEVEL
+          : NORMAL_PRIORITY_LEVEL
+        : toNumber(raw.priority, 0),
     source: toStringOrNull(raw.source ?? raw.booking_source),
     qr_secret: toStringOrNull(raw.qr_secret ?? raw.verification_secret),
     no_show_deadline: toStringOrNull(raw.no_show_deadline),
     status_reason: toStringOrNull(raw.status_reason ?? raw.cancel_reason ?? raw.reason),
     queue_date: toStringOrNull(raw.queue_date),
     called_at: toStringOrNull(raw.called_at),
-    serving_started_at: toStringOrNull(raw.serving_started_at),
+    serving_started_at: toStringOrNull(raw.serving_started_at ?? raw.serving_at),
     completed_at: toStringOrNull(raw.completed_at),
     created_at: toStringOrNull(raw.created_at) ?? new Date().toISOString(),
   };
@@ -266,6 +284,30 @@ export const queueService = {
     const client = getSupabaseClient();
     if (!client) {
       return { data: null, error: NOT_CONNECTED_ERROR, connected: false };
+    }
+
+    const { data: preflightBiz, error: preflightError } = await client
+      .from('businesses')
+      .select('id, status, booking_enabled, queue_paused, is_active, data_source, verification_status')
+      .eq('id', params.businessId)
+      .maybeSingle();
+
+    if (!preflightError && preflightBiz) {
+      const bizRecord = preflightBiz as Record<string, unknown>;
+      if (isOpenStreetMapSourceLike(bizRecord)) {
+        return {
+          data: null,
+          error: 'Unverified OpenStreetMap listings do not support SmartQ token booking.',
+          connected: true,
+        };
+      }
+      if (!isBookableBusinessRow(bizRecord)) {
+        return {
+          data: null,
+          error: 'This business is not verified or currently accepting SmartQ token bookings.',
+          connected: true,
+        };
+      }
     }
 
     const normalizedPriority =
@@ -538,7 +580,7 @@ export const queueService = {
         ? client
             .from('queue_tokens')
             .select(
-              'id, business_id, service_id, counter_id, token_number, display_token, status, priority, queue_date, called_at, serving_started_at, completed_at, no_show_deadline, created_at'
+              'id, business_id, service_id, counter_id, token_number, status, is_priority, queue_date, called_at, serving_at, completed_at, no_show_deadline, created_at'
             )
             .in('business_id', activeBusinessIds)
             .in('status', [...ACTIVE_TOKEN_STATUSES, 'completed'])
@@ -590,7 +632,7 @@ export const queueService = {
 
     const todayDate = getTodayIsoDate();
     const todayTokensByBusiness: CustomerLiveQueueSnapshot['todayTokensByBusiness'] = {};
-    const queueDataUnavailable = Boolean(activeBusinessIds.length > 0 && todayQueueRes.error);
+    let queueDataUnavailable = Boolean(activeBusinessIds.length > 0 && todayQueueRes.error);
     if (!todayQueueRes.error && todayQueueRes.data) {
       const mappedToday = ((todayQueueRes.data ?? []) as Record<string, unknown>[])
         .map(mapTokenRow)
@@ -601,6 +643,68 @@ export const queueService = {
           todayTokensByBusiness[t.business_id] = [];
         }
         todayTokensByBusiness[t.business_id].push(t);
+      }
+    }
+
+    // Supplement active businesses with anonymized server live queue tokens so RLS restricting
+    // peer customer rows never blinds Now Serving or positionAhead on MyTokensPage.
+    if (activeBusinessIds.length > 0) {
+      const supplementHeaders: Record<string, string> = { Accept: 'application/json' };
+      try {
+        const { data: sessionData } = await client.auth.getSession();
+        if (sessionData?.session?.access_token) {
+          supplementHeaders.Authorization = `Bearer ${sessionData.session.access_token}`;
+        }
+      } catch {
+        // Proceed without Bearer header if session unavailable
+      }
+      const supplementResults = await Promise.all(
+        activeBusinessIds.map(async (bizId) => {
+          try {
+            const res = await fetch(`/api/public/live-queue/${encodeURIComponent(bizId)}`, {
+              method: 'GET',
+              headers: supplementHeaders,
+            });
+            if (!res.ok) return null;
+            const payload = (await res.json()) as {
+              ok?: boolean;
+              tokens?: Record<string, unknown>[];
+            };
+            if (!payload.ok || !Array.isArray(payload.tokens)) return null;
+            return {
+              bizId,
+              tokens: payload.tokens.map((row) =>
+                mapTokenRow({
+                  ...row,
+                  customer_id: null,
+                  qr_secret: null,
+                })
+              ),
+            };
+          } catch {
+            return null;
+          }
+        })
+      );
+
+      let supplementedAny = false;
+      for (const item of supplementResults) {
+        if (!item) continue;
+        supplementedAny = true;
+        const existingList = todayTokensByBusiness[item.bizId] ?? [];
+        const byId = new Map<string, QueueTokenRecord>();
+        for (const anonTok of item.tokens) {
+          byId.set(anonTok.id, anonTok);
+        }
+        // Keep customer's own full token rows authoritative (preserving qr_secret & customer_id)
+        for (const ownOrDirect of existingList) {
+          byId.set(ownOrDirect.id, ownOrDirect);
+        }
+        todayTokensByBusiness[item.bizId] = Array.from(byId.values());
+      }
+
+      if (supplementedAny) {
+        queueDataUnavailable = false;
       }
     }
 
@@ -650,15 +754,15 @@ export const queueService = {
       return { data: null, error: NOT_CONNECTED_ERROR, connected: false };
     }
 
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
+    const todayIst = getTodayIsoDate();
+    const startOfIstTodayIso = getIstStartOfTodayIso();
 
     const [tokensRes, servicesRes, countersRes] = await Promise.all([
       client
         .from('queue_tokens')
         .select('*')
         .eq('business_id', businessId)
-        .gte('created_at', startOfToday.toISOString())
+        .or(`queue_date.eq.${todayIst},created_at.gte.${startOfIstTodayIso}`)
         .limit(300),
       client.from('services').select('*').eq('business_id', businessId),
       client.from('counters').select('*').eq('business_id', businessId),
@@ -786,6 +890,67 @@ export const queueService = {
       matched: true,
       token: matchedToken,
       message: `Verified ${matchedToken.display_token} (${matchedToken.status}).`,
+    };
+  },
+
+  /**
+   * Allows a customer to switch their counter preference while their token is still waiting.
+   */
+  async switchTokenCounter(
+    tokenId: string,
+    counterId: string | null
+  ): Promise<ServiceResult<QueueTokenRecord | null>> {
+    const client = getSupabaseClient();
+    if (!client) {
+      return { data: null, error: NOT_CONNECTED_ERROR, connected: false };
+    }
+
+    const rpcRes = await client.rpc('customer_switch_token_counter', {
+      p_token_id: tokenId,
+      p_counter_id: counterId,
+    });
+
+    if (!rpcRes.error && rpcRes.data) {
+      const row = Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data;
+      if (row && typeof row === 'object') {
+        return {
+          data: mapTokenRow(row as Record<string, unknown>),
+          error: null,
+          connected: true,
+        };
+      }
+    }
+
+    if (rpcRes.error && !isRpcMissingError(rpcRes.error)) {
+      return {
+        data: null,
+        error: sanitizeSupabaseError(rpcRes.error.message),
+        connected: true,
+      };
+    }
+
+    const { data: authData, error: authErr } = await client.auth.getUser();
+    if (authErr || !authData.user) {
+      return { data: null, error: 'Please sign in to switch counter.', connected: true };
+    }
+
+    const { data, error } = await client
+      .from('queue_tokens')
+      .update({ counter_id: counterId })
+      .eq('id', tokenId)
+      .eq('customer_id', authData.user.id)
+      .eq('status', 'waiting')
+      .select('*')
+      .single();
+
+    if (error) {
+      return { data: null, error: sanitizeSupabaseError(error.message), connected: true };
+    }
+
+    return {
+      data: mapTokenRow(data as Record<string, unknown>),
+      error: null,
+      connected: true,
     };
   },
 };

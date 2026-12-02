@@ -4,6 +4,7 @@ import { AdminModule } from '../modules/admin';
 import { AuthPage } from '../modules/auth';
 import { BusinessModule } from '../modules/business';
 import { BusinessProfilePage } from '../modules/businessProfile';
+import { CustomerModule } from '../modules/customer';
 import { ExplorePage } from '../modules/explore';
 import { HealthStatusPage } from '../modules/health';
 import { MyHistoryPage } from '../modules/history';
@@ -92,10 +93,18 @@ export function AppRouter() {
         }
       />
       <Route
+        path={APP_ROUTES.CUSTOMER}
+        element={
+          <ProtectedRoute allowedRoles={['customer']}>
+            <CustomerModule />
+          </ProtectedRoute>
+        }
+      />
+      <Route
         path={`${APP_ROUTES.CUSTOMER}/*`}
         element={
           <ProtectedRoute allowedRoles={['customer']}>
-            <Navigate to={APP_ROUTES.TOKENS} replace />
+            <Navigate to={APP_ROUTES.CUSTOMER} replace />
           </ProtectedRoute>
         }
       />

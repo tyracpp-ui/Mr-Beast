@@ -8,6 +8,7 @@ import type { HealthCheckResult, ServiceResult } from './types';
 
 const NOT_CONNECTED_ERROR = 'Supabase not connected yet';
 const HEALTH_CHECK_TIMEOUT_MS = 8000;
+const REALTIME_PROBE_TIMEOUT_MS = 4000;
 
 export interface SelectOptions {
   columns?: string;
@@ -17,6 +18,23 @@ export interface SelectOptions {
     ascending?: boolean;
   };
   filters?: Record<string, string | number | boolean>;
+}
+
+function withTimeout<T>(promise: PromiseLike<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`));
+    }, ms);
+    Promise.resolve(promise)
+      .then((val) => {
+        window.clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      });
+  });
 }
 
 export const databaseService = {
@@ -105,8 +123,8 @@ export const databaseService = {
   },
 
   /**
-   * Performs a live Supabase connectivity check using the initialized Supabase client
-   * against public.businesses (compatible with both anon JWT and sb_publishable_ keys).
+   * Performs independent live Supabase connectivity checks for Database, Auth,
+   * Storage, and Realtime without fabricating readiness states.
    */
   async checkBackendHealth(): Promise<HealthCheckResult> {
     const checkedAt = new Date().toISOString();
@@ -161,88 +179,156 @@ export const databaseService = {
       };
     }
 
-    let timeoutId: number | undefined;
-    try {
-      const queryPromise = supabase
-        .from('businesses')
-        .select('id', { count: 'exact', head: true });
-
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timeoutId = window.setTimeout(() => {
-          reject(new Error(`Connection timed out after ${HEALTH_CHECK_TIMEOUT_MS / 1000}s`));
-        }, HEALTH_CHECK_TIMEOUT_MS);
-      });
-
-      const { error, status, count } = await Promise.race([queryPromise, timeoutPromise]);
-
-      if (!error) {
-        const recordNote =
-          typeof count === 'number'
-            ? ` (${count} ${count === 1 ? 'business record' : 'business records'} accessible)`
-            : '';
-
+    // 1. Database probe
+    const dbProbe = async (): Promise<{
+      ok: boolean;
+      status: number | null;
+      count: number | null;
+      error: string | null;
+    }> => {
+      try {
+        const res = await withTimeout(
+          supabase.from('businesses').select('id', { count: 'exact', head: true }),
+          HEALTH_CHECK_TIMEOUT_MS,
+          'Database check'
+        );
         return {
-          connected: true,
-          configured: true,
-          clientInitialized: true,
-          checkedAt,
-          statusLabel: 'Supabase Connected',
-          detail: `Supabase client connected and verified live database query on public.businesses${recordNote}.`,
-          errorMessage: null,
-          httpStatus: typeof status === 'number' ? status : 200,
-          capabilities: {
-            auth: 'ready',
-            database: 'ready',
-            storage: 'ready',
-            realtime: 'ready',
-          },
+          ok: !res.error,
+          status: typeof res.status === 'number' ? res.status : null,
+          count: typeof res.count === 'number' ? res.count : null,
+          error: res.error ? sanitizeSupabaseError(res.error.message) : null,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          status: null,
+          count: null,
+          error: sanitizeSupabaseError(
+            err instanceof Error ? err.message : 'Network error reaching Supabase database'
+          ),
         };
       }
+    };
 
-      const errorMessage = sanitizeSupabaseError(
-        error.message || 'Unable to verify Supabase database query.'
-      );
-
-      return {
-        connected: false,
-        configured: true,
-        clientInitialized: true,
-        checkedAt,
-        statusLabel: 'Supabase Connection Failed',
-        detail: errorMessage,
-        errorMessage,
-        httpStatus: typeof status === 'number' ? status : null,
-        capabilities: {
-          auth: 'error',
-          database: 'error',
-          storage: 'error',
-          realtime: 'error',
-        },
-      };
-    } catch (err) {
-      const rawMessage = err instanceof Error ? err.message : 'Network error reaching Supabase';
-      const errorMessage = sanitizeSupabaseError(rawMessage);
-
-      return {
-        connected: false,
-        configured: true,
-        clientInitialized: true,
-        checkedAt,
-        statusLabel: 'Supabase Connection Failed',
-        detail: errorMessage,
-        errorMessage,
-        httpStatus: null,
-        capabilities: {
-          auth: 'error',
-          database: 'error',
-          storage: 'error',
-          realtime: 'error',
-        },
-      };
-    } finally {
-      if (timeoutId !== undefined) {
-        window.clearTimeout(timeoutId);
+    // 2. Auth probe
+    const authProbe = async (): Promise<'ready' | 'error'> => {
+      try {
+        const res = await withTimeout(
+          supabase.auth.getSession(),
+          HEALTH_CHECK_TIMEOUT_MS,
+          'Auth check'
+        );
+        return res.error ? 'error' : 'ready';
+      } catch {
+        return 'error';
       }
+    };
+
+    // 3. Storage probe (anon listBuckets may return [] or RLS 401/403 while still reachable)
+    const storageProbe = async (): Promise<'ready' | 'error'> => {
+      try {
+        const res = await withTimeout(
+          supabase.storage.listBuckets(),
+          HEALTH_CHECK_TIMEOUT_MS,
+          'Storage check'
+        );
+        if (!res.error) return 'ready';
+        const msg = (res.error.message || '').toLowerCase();
+        if (
+          msg.includes('permission') ||
+          msg.includes('unauthorized') ||
+          msg.includes('not allowed') ||
+          msg.includes('rls')
+        ) {
+          return 'ready';
+        }
+        return 'error';
+      } catch {
+        return 'error';
+      }
+    };
+
+    // 4. Realtime probe (brief ephemeral channel handshake)
+    const realtimeProbe = (): Promise<'ready' | 'error'> =>
+      new Promise<'ready' | 'error'>((resolve) => {
+        let settled = false;
+        const channelName = `smartq-health-${Date.now()}`;
+        const channel = supabase.channel(channelName);
+
+        const finish = (result: 'ready' | 'error') => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          void supabase.removeChannel(channel);
+          resolve(result);
+        };
+
+        const timer = window.setTimeout(() => finish('error'), REALTIME_PROBE_TIMEOUT_MS);
+
+        try {
+          channel.subscribe((status) => {
+            if (status === 'SUBSCRIBED') {
+              finish('ready');
+            } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+              finish('error');
+            }
+          });
+        } catch {
+          finish('error');
+        }
+      });
+
+    const [dbResult, authState, storageState, realtimeState] = await Promise.all([
+      dbProbe(),
+      authProbe(),
+      storageProbe(),
+      realtimeProbe(),
+    ]);
+
+    if (dbResult.ok) {
+      const recordNote =
+        typeof dbResult.count === 'number'
+          ? ` (${dbResult.count} ${dbResult.count === 1 ? 'business record' : 'business records'} accessible)`
+          : '';
+      const sourceNote =
+        config.configSource === 'runtime_server'
+          ? ' via runtime server config'
+          : ' via Vite environment config';
+
+      return {
+        connected: true,
+        configured: true,
+        clientInitialized: true,
+        checkedAt,
+        statusLabel: 'Supabase Connected',
+        detail: `Supabase client connected${sourceNote} and verified live query on public.businesses${recordNote}.`,
+        errorMessage: null,
+        httpStatus: dbResult.status ?? 200,
+        capabilities: {
+          auth: authState,
+          database: 'ready',
+          storage: storageState,
+          realtime: realtimeState,
+        },
+      };
     }
+
+    const errorMessage = dbResult.error || 'Unable to verify Supabase database query.';
+    return {
+      connected: false,
+      configured: true,
+      clientInitialized: true,
+      checkedAt,
+      statusLabel: 'Supabase Connection Failed',
+      detail: errorMessage,
+      errorMessage,
+      httpStatus: dbResult.status,
+      capabilities: {
+        auth: authState,
+        database: 'error',
+        storage: storageState,
+        realtime: realtimeState,
+      },
+    };
   },
 };

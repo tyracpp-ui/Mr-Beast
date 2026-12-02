@@ -5,6 +5,21 @@ export type ActiveSupabaseKeyVar =
   | 'VITE_SUPABASE_ANON_KEY'
   | null;
 
+export type SupabaseConfigSource = 'vite_env' | 'runtime_server' | 'none';
+
+export interface SmartQRuntimeConfig {
+  supabaseUrl?: string;
+  supabaseAnonKey?: string;
+  supabasePublishableKey?: string;
+  vapidPublicKey?: string;
+}
+
+declare global {
+  interface Window {
+    __SMARTQ_RUNTIME_CONFIG__?: SmartQRuntimeConfig;
+  }
+}
+
 export interface SupabaseConfigStatus {
   isConfigured: boolean;
   clientInitialized: boolean;
@@ -13,30 +28,11 @@ export interface SupabaseConfigStatus {
   urlValid: boolean;
   keyRejectedReason: string | null;
   activeKeyVar: ActiveSupabaseKeyVar;
-  missingVars: Array<'VITE_SUPABASE_URL' | 'VITE_SUPABASE_ANON_KEY (or VITE_SUPABASE_PUBLISHABLE_KEY)'>;
+  configSource: SupabaseConfigSource;
+  missingVars: Array<
+    'VITE_SUPABASE_URL' | 'VITE_SUPABASE_ANON_KEY (or VITE_SUPABASE_PUBLISHABLE_KEY)'
+  >;
   statusMessage: string;
-}
-
-const rawSupabaseUrl = (import.meta.env.VITE_SUPABASE_URL ?? '').trim().replace(/\/+$/, '');
-const rawAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY ?? '').trim();
-const rawPublishableKey = (import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ?? '').trim();
-
-const activeKeyVar: ActiveSupabaseKeyVar = rawAnonKey
-  ? 'VITE_SUPABASE_ANON_KEY'
-  : rawPublishableKey
-    ? 'VITE_SUPABASE_PUBLISHABLE_KEY'
-    : null;
-
-const rawSupabaseKey = rawAnonKey || rawPublishableKey;
-
-function isValidHttpUrl(value: string): boolean {
-  if (!value) return false;
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
-  } catch {
-    return false;
-  }
 }
 
 function isNonPlaceholderKey(value: string): boolean {
@@ -51,6 +47,16 @@ function isNonPlaceholderKey(value: string): boolean {
   );
 }
 
+function isValidHttpUrl(value: string): boolean {
+  if (!value) return false;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 function detectForbiddenSecretKey(value: string): string | null {
   if (!value) return null;
   if (value.startsWith('sb_secret_')) {
@@ -60,7 +66,8 @@ function detectForbiddenSecretKey(value: string): string | null {
   if (parts.length === 3) {
     try {
       const normalized = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-      const payloadJson = atob(normalized);
+      const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+      const payloadJson = atob(padded);
       const payload = JSON.parse(payloadJson) as { role?: string };
       if (payload.role === 'service_role') {
         return 'A service_role key was detected in frontend environment variables. Use the public Publishable or Anon key instead.';
@@ -72,10 +79,71 @@ function detectForbiddenSecretKey(value: string): string | null {
   return null;
 }
 
+const runtimeConfig: SmartQRuntimeConfig =
+  typeof window !== 'undefined' && window.__SMARTQ_RUNTIME_CONFIG__
+    ? window.__SMARTQ_RUNTIME_CONFIG__
+    : {};
+
+const buildUrl = (
+  typeof import.meta !== 'undefined' && import.meta.env
+    ? (import.meta.env.VITE_SUPABASE_URL ?? '')
+    : ''
+)
+  .trim()
+  .replace(/\/+$/, '');
+const runtimeUrl = (runtimeConfig.supabaseUrl ?? '').trim().replace(/\/+$/, '');
+
+const buildAnonKey = (
+  typeof import.meta !== 'undefined' && import.meta.env
+    ? (import.meta.env.VITE_SUPABASE_ANON_KEY ?? '')
+    : ''
+).trim();
+const buildPublishableKey = (
+  typeof import.meta !== 'undefined' && import.meta.env
+    ? (import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ?? '')
+    : ''
+).trim();
+const runtimeAnonKey = (runtimeConfig.supabaseAnonKey ?? '').trim();
+const runtimePublishableKey = (runtimeConfig.supabasePublishableKey ?? '').trim();
+
+const validBuildUrl = isValidHttpUrl(buildUrl) ? buildUrl : '';
+const validBuildAnon = isNonPlaceholderKey(buildAnonKey) ? buildAnonKey : '';
+const validBuildPublishable = isNonPlaceholderKey(buildPublishableKey) ? buildPublishableKey : '';
+
+const useBuildUrl = Boolean(validBuildUrl || (!runtimeUrl && buildUrl));
+const rawSupabaseUrl = useBuildUrl ? buildUrl : runtimeUrl;
+
+let rawSupabaseKey = '';
+let activeKeyVar: ActiveSupabaseKeyVar = null;
+let keyFromRuntime = false;
+
+if (validBuildAnon) {
+  rawSupabaseKey = validBuildAnon;
+  activeKeyVar = 'VITE_SUPABASE_ANON_KEY';
+} else if (validBuildPublishable) {
+  rawSupabaseKey = validBuildPublishable;
+  activeKeyVar = 'VITE_SUPABASE_PUBLISHABLE_KEY';
+} else if (isNonPlaceholderKey(runtimeAnonKey)) {
+  rawSupabaseKey = runtimeAnonKey;
+  activeKeyVar = 'VITE_SUPABASE_ANON_KEY';
+  keyFromRuntime = true;
+} else if (isNonPlaceholderKey(runtimePublishableKey)) {
+  rawSupabaseKey = runtimePublishableKey;
+  activeKeyVar = 'VITE_SUPABASE_PUBLISHABLE_KEY';
+  keyFromRuntime = true;
+}
+
 const hasUrl = rawSupabaseUrl.length > 0;
 const urlValid = isValidHttpUrl(rawSupabaseUrl);
 const hasKey = isNonPlaceholderKey(rawSupabaseKey);
 const keyRejectedReason = hasKey ? detectForbiddenSecretKey(rawSupabaseKey) : null;
+
+const configSource: SupabaseConfigSource =
+  !hasUrl && !hasKey
+    ? 'none'
+    : !useBuildUrl || keyFromRuntime
+      ? 'runtime_server'
+      : 'vite_env';
 
 export const isSupabaseConfigured: boolean =
   hasUrl && urlValid && hasKey && keyRejectedReason === null;
@@ -101,10 +169,23 @@ if (isSupabaseConfigured) {
   }
 }
 
+// Safe boolean-only startup diagnostic (never prints keys, URLs, or secrets)
+if (typeof window !== 'undefined') {
+  console.info('[SmartQ] Supabase initialization check:', {
+    configured: isSupabaseConfigured,
+    clientInitialized: createdClient !== null,
+    hasUrl,
+    urlValid,
+    hasKey,
+    activeKeyVar,
+    source: configSource,
+  });
+}
+
 /**
  * Centralized Supabase client initialized conditionally.
- * Remains null when required environment variables are missing or invalid
- * so the application preview runs safely without requiring credentials.
+ * Reads build-time VITE_SUPABASE_* env vars first, with automatic fallback to
+ * server-injected window.__SMARTQ_RUNTIME_CONFIG__ so production builds work seamlessly.
  * Only public Publishable / Anon keys are accepted in frontend code.
  */
 export const supabase: SupabaseClient | null = createdClient;
@@ -187,6 +268,7 @@ export function getSupabaseConfigStatus(): SupabaseConfigStatus {
     urlValid,
     keyRejectedReason,
     activeKeyVar,
+    configSource,
     missingVars,
     statusMessage,
   };

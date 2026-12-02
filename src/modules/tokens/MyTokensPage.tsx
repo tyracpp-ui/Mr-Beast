@@ -61,6 +61,7 @@ export function MyTokensPage() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
+  const [switchingTokenId, setSwitchingTokenId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [realtimeState, setRealtimeState] = useState<RealtimeHealthState>('idle');
   const [notificationPermission, setNotificationPermission] = useState<
@@ -529,6 +530,20 @@ export function MyTokensPage() {
     await fetchSnapshot({ silent: true });
   };
 
+  const handleSwitchCounter = async (tokenId: string, nextCounterId: string) => {
+    setActionError(null);
+    setSwitchingTokenId(tokenId);
+    const result = await queueService.switchTokenCounter(tokenId, nextCounterId || null);
+    setSwitchingTokenId(null);
+
+    if (result.error) {
+      setActionError(result.error);
+      return;
+    }
+
+    await fetchSnapshot({ silent: true });
+  };
+
   const activeTokens = useMemo(
     () => tokenViews.filter((v) => isActiveTokenStatus(v.token.status)),
     [tokenViews]
@@ -536,6 +551,10 @@ export function MyTokensPage() {
   const pastTokens = useMemo(
     () => tokenViews.filter((v) => !isActiveTokenStatus(v.token.status)),
     [tokenViews]
+  );
+  const hasCompletedPastTokens = useMemo(
+    () => pastTokens.some((v) => v.token.status === 'completed'),
+    [pastTokens]
   );
 
   return (
@@ -894,8 +913,14 @@ export function MyTokensPage() {
                           <dt className="text-xs font-medium text-[var(--sq-text-muted)]">
                             {t('tokens.labelNowServing')}
                           </dt>
-                          <dd className="mt-1.5 text-base sm:text-lg font-mono tabular-nums font-extrabold text-[var(--sq-text-strong)]">
-                            {view.nowServingToken ?? '—'}
+                          <dd
+                            className={`mt-1.5 font-extrabold tabular-nums ${
+                              view.nowServingToken
+                                ? 'text-base sm:text-lg font-mono text-[var(--sq-text-strong)]'
+                                : 'text-xs sm:text-sm font-semibold text-[var(--sq-text-muted)]'
+                            }`}
+                          >
+                            {view.nowServingToken ?? 'No token serving'}
                           </dd>
                         </div>
 
@@ -915,9 +940,45 @@ export function MyTokensPage() {
                         {etaExplanation}
                       </p>
 
-                      {/* Customer Self-Cancellation */}
+                      {/* Customer Self-Cancellation & Waiting Counter Switcher */}
                       {isCancellable ? (
-                        <div className="pt-1">
+                        <div className="pt-1 space-y-2.5">
+                          {token.status === 'waiting' &&
+                          (snapshot?.countersByBusiness[token.business_id] ?? []).filter(
+                            (c) => c.is_active
+                          ).length > 0 ? (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <label
+                                htmlFor={`switch-counter-${token.id}`}
+                                className="text-xs font-semibold text-[var(--sq-text-muted)]"
+                              >
+                                {t('tokens.switchCounter')}:
+                              </label>
+                              <select
+                                id={`switch-counter-${token.id}`}
+                                value={token.counter_id ?? ''}
+                                disabled={switchingTokenId === token.id}
+                                onChange={(e) => void handleSwitchCounter(token.id, e.target.value)}
+                                className="sq-input min-h-[38px] px-3 py-1.5 text-xs font-semibold"
+                              >
+                                <option value="">{t('tokens.anyCounter')}</option>
+                                {(snapshot?.countersByBusiness[token.business_id] ?? [])
+                                  .filter((c) => c.is_active)
+                                  .map((c) => (
+                                    <option key={c.id} value={c.id}>
+                                      {c.name}
+                                      {c.counter_number ? ` (#${c.counter_number})` : ''}
+                                    </option>
+                                  ))}
+                              </select>
+                              {switchingTokenId === token.id ? (
+                                <span className="text-xs text-[var(--sq-text-muted)]">
+                                  {t('tokens.switchingCounter')}
+                                </span>
+                              ) : null}
+                            </div>
+                          ) : null}
+
                           {confirmCancelId === token.id ? (
                             <div className="flex flex-wrap items-center gap-2.5 rounded-2xl border border-[var(--sq-danger-border)] bg-[var(--sq-danger-bg)] p-3.5">
                               <span className="text-xs font-semibold text-[var(--sq-danger-text)]">
@@ -989,13 +1050,23 @@ export function MyTokensPage() {
 
       {/* Past Tokens */}
       <section className="sq-glass-card overflow-hidden">
-        <div className="px-6 py-4 border-b border-[var(--sq-border-subtle)]">
-          <h2 className="text-base font-bold text-[var(--sq-text-strong)]">
-            {t('tokens.pastHeading')}
-          </h2>
-          <p className="text-xs text-[var(--sq-text-muted)] mt-0.5">
-            Completed, cancelled, and no-show token history.
-          </p>
+        <div className="px-6 py-4 border-b border-[var(--sq-border-subtle)] flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold text-[var(--sq-text-strong)]">
+              {t('tokens.pastHeading')}
+            </h2>
+            <p className="text-xs text-[var(--sq-text-muted)] mt-0.5">
+              Completed, cancelled, and no-show token history.
+            </p>
+          </div>
+          {hasCompletedPastTokens ? (
+            <Link
+              to="/history"
+              className="text-xs font-semibold text-[var(--sq-accent)] hover:underline whitespace-nowrap"
+            >
+              {t('tokens.pendingFeedbackBanner')} {t('tokens.rateCompletedVisits')} →
+            </Link>
+          ) : null}
         </div>
 
         {pastTokens.length === 0 ? (
@@ -1016,6 +1087,10 @@ export function MyTokensPage() {
               <tbody className="divide-y divide-[var(--sq-border-subtle)] text-sm">
                 {pastTokens.map(({ token }) => {
                   const meta = TOKEN_STATUS_META[token.status];
+                  const shopProfileUrl = token.business_slug
+                    ? `/shop/${encodeURIComponent(token.business_slug)}`
+                    : `/business-profile/${encodeURIComponent(token.business_id)}`;
+                  const reviewUrl = `${shopProfileUrl}#reviews`;
                   return (
                     <tr
                       key={token.id}
@@ -1041,9 +1116,25 @@ export function MyTokensPage() {
                         ) : null}
                       </td>
                       <td className="py-3.5 px-6 whitespace-nowrap">
-                        <span className={`text-xs font-semibold ${meta.textClass}`}>
-                          {getLocalizedTokenStatusLabel(language, token.status)}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <span className={`text-xs font-semibold ${meta.textClass}`}>
+                            {getLocalizedTokenStatusLabel(language, token.status)}
+                          </span>
+                          {token.status === 'completed' ? (
+                            <Link
+                              to={reviewUrl}
+                              className="text-xs font-semibold text-[var(--sq-accent)] hover:underline"
+                            >
+                              Rate Visit →
+                            </Link>
+                          ) : null}
+                          <Link
+                            to={shopProfileUrl}
+                            className="text-xs font-semibold text-[var(--sq-text-muted)] hover:text-[var(--sq-text-strong)] hover:underline"
+                          >
+                            {t('tokens.bookAgain')}
+                          </Link>
+                        </div>
                       </td>
                       <td className="py-3.5 px-6 font-mono text-xs tabular-nums text-[var(--sq-text-muted)] whitespace-nowrap">
                         {new Date(token.created_at).toLocaleDateString()}

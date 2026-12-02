@@ -5,18 +5,22 @@ import type {
   ParsedLocalityImportRow,
 } from '../lib/bulkImport';
 import { hasValidCoordinates } from '../lib/location';
+import { resolveBusinessVerificationAndBookingFlags } from '../lib/osmSafety';
 import { getSupabaseClient, sanitizeSupabaseError } from '../lib/supabase';
 import { isEnumStatusInputError } from './businessService';
 import type {
   AdminCoverageOverview,
   AdminLogRecord,
+  AdminPlatformOverview,
+  AdminUserSummary,
   BusinessDiscoveryItem,
   DistributionBucket,
   ServiceResult,
+  UserRole,
 } from './types';
+import { isOsmListing } from '../lib/businessIntelligence';
 
 const NOT_CONNECTED_ERROR = 'Supabase not connected yet';
-const PUBLIC_BUSINESS_STATUSES = ['verified', 'active', 'bookable'] as const;
 
 function toNumberOrNull(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
@@ -49,13 +53,10 @@ async function parseJsonSafe<T>(response: Response): Promise<T | null> {
 function mapAdminBusinessRow(raw: Record<string, unknown>): BusinessDiscoveryItem {
   const lat = toNumberOrNull(raw.lat ?? raw.latitude);
   const lng = toNumberOrNull(raw.lng ?? raw.longitude);
-  const businessStatus = toStringOrNull(raw.status)?.toLowerCase() ?? 'pending';
-  const verificationStatus = toStringOrNull(raw.verification_status) ?? businessStatus;
-  const isVerified =
-    typeof raw.is_verified === 'boolean'
-      ? raw.is_verified
-      : businessStatus === 'verified' || businessStatus === 'bookable';
-  const isActive = (PUBLIC_BUSINESS_STATUSES as readonly string[]).includes(businessStatus);
+  const flags = resolveBusinessVerificationAndBookingFlags({
+    ...raw,
+    status: toStringOrNull(raw.status)?.toLowerCase() ?? 'pending',
+  });
 
   return {
     id: String(raw.id),
@@ -78,16 +79,16 @@ function mapAdminBusinessRow(raw: Record<string, unknown>): BusinessDiscoveryIte
         : raw.opening_hours && typeof raw.opening_hours === 'object'
           ? (raw.opening_hours as Record<string, string>)
           : null,
-    is_verified: isVerified,
-    verification_status: verificationStatus,
-    status: businessStatus,
+    is_verified: flags.is_verified,
+    verification_status: flags.verification_status,
+    status: flags.status,
     data_source: toStringOrNull(raw.data_source),
     is_demo: Boolean(raw.is_demo),
-    is_active: isActive,
-    supports_smartq_booking: Boolean(raw.booking_enabled ?? false),
+    is_active: flags.is_active,
+    supports_smartq_booking: flags.supports_smartq_booking,
     queue_paused: Boolean(raw.queue_paused ?? false),
     no_show_grace_minutes: Math.max(1, Math.floor(toNumberOrNull(raw.no_show_grace_minutes) ?? 5)),
-    average_rating: toNumberOrNull(raw.average_rating ?? raw.rating),
+    average_rating: toNumberOrNull(raw.average_rating ?? raw.rating_avg ?? raw.rating),
     review_count: Math.max(0, Math.floor(toNumberOrNull(raw.review_count) ?? 0)),
     active_services_count: Math.max(0, Math.floor(toNumberOrNull(raw.active_services_count) ?? 0)),
     created_at: toStringOrNull(raw.created_at),
@@ -98,22 +99,25 @@ function mapAdminLogRow(raw: Record<string, unknown>): AdminLogRecord {
   let details: Record<string, unknown> | null = null;
   if (raw.details && typeof raw.details === 'object' && !Array.isArray(raw.details)) {
     details = raw.details as Record<string, unknown>;
-  } else if (raw.metadata && typeof raw.metadata === 'object' && !Array.isArray(raw.metadata)) {
-    details = raw.metadata as Record<string, unknown>;
   }
 
   return {
     id: String(raw.id),
-    admin_id: toStringOrNull(raw.admin_id ?? raw.actor_id),
+    actor_id: toStringOrNull(raw.actor_id ?? raw.admin_id),
     action: toStringOrNull(raw.action) ?? 'admin_action',
-    target_table: toStringOrNull(raw.target_table ?? raw.entity_type),
+    target_type: toStringOrNull(raw.target_type ?? raw.target_table ?? raw.entity_type),
     target_id: toStringOrNull(raw.target_id ?? raw.entity_id),
     details,
     created_at: toStringOrNull(raw.created_at) ?? new Date().toISOString(),
   };
 }
 
-export type AdminBusinessFilter = 'pending_unverified' | 'bookable_verified' | 'rejected' | 'all';
+export type AdminBusinessFilter =
+  | 'pending_unverified'
+  | 'osm_map_listings'
+  | 'bookable_verified'
+  | 'rejected'
+  | 'all';
 export type BulkImportTargetStatus = 'unverified' | 'pending' | 'verified' | 'bookable';
 
 export interface ImportServerStatus {
@@ -195,6 +199,8 @@ export const adminService = {
 
       if (filter === 'pending_unverified') {
         query = query.in('status', ['pending', 'unverified']);
+      } else if (filter === 'osm_map_listings') {
+        query = query.ilike('data_source', '%osm%');
       } else if (filter === 'bookable_verified') {
         query = query.in(
           'status',
@@ -218,17 +224,58 @@ export const adminService = {
       return { data: [], error: sanitizeSupabaseError(error.message), connected: true };
     }
 
+    let mapped = ((data ?? []) as Record<string, unknown>[]).map(mapAdminBusinessRow);
+    if (filter === 'osm_map_listings') {
+      mapped = mapped.filter((b) => isOsmListing(b));
+    }
+
+    if (mapped.length > 0) {
+      const bizIds = mapped.map((b) => b.id);
+      const [servicesRes, countersRes] = await Promise.all([
+        client.from('services').select('business_id, is_active').in('business_id', bizIds),
+        client.from('counters').select('business_id, is_active').in('business_id', bizIds),
+      ]);
+
+      const serviceCounts = new Map<string, number>();
+      if (!servicesRes.error && servicesRes.data) {
+        for (const row of servicesRes.data as Array<{ business_id?: string; is_active?: boolean }>) {
+          if (row.business_id && row.is_active !== false) {
+            serviceCounts.set(row.business_id, (serviceCounts.get(row.business_id) ?? 0) + 1);
+          }
+        }
+      }
+
+      const counterCounts = new Map<string, number>();
+      if (!countersRes.error && countersRes.data) {
+        for (const row of countersRes.data as Array<{ business_id?: string; is_active?: boolean }>) {
+          if (row.business_id && row.is_active !== false) {
+            counterCounts.set(row.business_id, (counterCounts.get(row.business_id) ?? 0) + 1);
+          }
+        }
+      }
+
+      mapped = mapped.map((b) => ({
+        ...b,
+        active_services_count: serviceCounts.has(b.id)
+          ? (serviceCounts.get(b.id) ?? 0)
+          : b.active_services_count,
+        active_counters_count: counterCounts.get(b.id) ?? 0,
+      }));
+    }
+
     return {
-      data: ((data ?? []) as Record<string, unknown>[]).map(mapAdminBusinessRow),
+      data: mapped,
       error: null,
       connected: true,
     };
   },
 
   async logAdminAction(params: {
-    adminId: string;
+    actorId?: string;
+    adminId?: string;
     action: string;
-    targetTable: string;
+    targetType?: string;
+    targetTable?: string;
     targetId: string | null;
     details?: Record<string, unknown>;
   }): Promise<ServiceResult<null>> {
@@ -237,30 +284,16 @@ export const adminService = {
       return { data: null, error: NOT_CONNECTED_ERROR, connected: false };
     }
 
-    const primaryPayload: Record<string, unknown> = {
-      admin_id: params.adminId,
+    const actorId = params.actorId ?? params.adminId ?? '';
+    const targetType = params.targetType ?? params.targetTable ?? 'businesses';
+
+    const { error } = await client.from('admin_logs').insert({
+      actor_id: actorId,
       action: params.action,
-      target_table: params.targetTable,
+      target_type: targetType,
       target_id: params.targetId,
       details: params.details ?? {},
-    };
-
-    const { error } = await client.from('admin_logs').insert(primaryPayload);
-
-    if (error && error.message.includes('details')) {
-      const alt = await client.from('admin_logs').insert({
-        admin_id: params.adminId,
-        action: params.action,
-        target_table: params.targetTable,
-        target_id: params.targetId,
-        metadata: params.details ?? {},
-      });
-      return {
-        data: null,
-        error: alt.error ? sanitizeSupabaseError(alt.error.message) : null,
-        connected: true,
-      };
-    }
+    });
 
     return {
       data: null,
@@ -282,38 +315,74 @@ export const adminService = {
       return { data: null, error: NOT_CONNECTED_ERROR, connected: false };
     }
 
-    const updatePayload =
-      params.decision === 'approve'
-        ? { status: 'bookable', booking_enabled: true }
-        : { status: 'rejected', booking_enabled: false };
+    const token = await getAdminAccessToken();
+    if (token) {
+      try {
+        const response = await fetch(
+          `/api/admin/businesses/${encodeURIComponent(params.businessId)}/review`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              decision: params.decision,
+              note: params.note?.trim() || null,
+            }),
+          }
+        );
+        const body = await parseJsonSafe<{
+          ok?: boolean;
+          business?: Record<string, unknown>;
+          error?: string;
+          code?: string;
+        }>(response);
 
-    const { data, error } = await client
-      .from('businesses')
-      .update(updatePayload)
-      .eq('id', params.businessId)
-      .select('*')
-      .single();
+        if (response.ok && body?.ok && body.business) {
+          return {
+            data: mapAdminBusinessRow(body.business),
+            error: null,
+            connected: true,
+          };
+        }
 
-    if (error) {
-      return { data: null, error: sanitizeSupabaseError(error.message), connected: true };
+        if (response.status !== 503 && body?.code !== 'MISSING_SERVICE_ROLE_KEY') {
+          return {
+            data: null,
+            error: body?.error ?? `Review request failed (HTTP ${response.status}).`,
+            connected: true,
+          };
+        }
+      } catch {
+        // Fall through to Postgres RPC
+      }
     }
 
-    await this.logAdminAction({
-      adminId: params.adminId,
-      action: params.decision === 'approve' ? 'approve_business' : 'reject_business',
-      targetTable: 'businesses',
-      targetId: params.businessId,
-      details: {
-        business_name: params.businessName,
-        previous_status: params.previousStatus,
-        new_status: updatePayload.status,
-        booking_enabled: updatePayload.booking_enabled,
-        note: params.note?.trim() || null,
-      },
+    const rpcRes = await client.rpc('admin_review_business', {
+      p_business_id: params.businessId,
+      p_decision: params.decision,
+      p_note: params.note?.trim() || null,
     });
 
+    if (rpcRes.error) {
+      return {
+        data: null,
+        error: sanitizeSupabaseError(rpcRes.error.message),
+        connected: true,
+      };
+    }
+
+    const raw = (Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data) as Record<
+      string,
+      unknown
+    > | null;
+    if (!raw) {
+      return { data: null, error: 'Review did not return updated business.', connected: true };
+    }
+
     return {
-      data: mapAdminBusinessRow(data as Record<string, unknown>),
+      data: mapAdminBusinessRow(raw),
       error: null,
       connected: true,
     };
@@ -769,17 +838,20 @@ export const adminService = {
   },
 
   /**
-   * Writes an admin bulk-import audit log entry server-side (admin_id derived from verified JWT).
+   * Writes an admin bulk-import audit log entry server-side (actor_id derived from verified JWT).
    */
   async logBulkImportAudit(params: {
     action: string;
-    targetTable: string;
+    targetType?: string;
+    targetTable?: string;
     details?: Record<string, unknown>;
   }): Promise<ServiceResult<null>> {
     const token = await getAdminAccessToken();
     if (!token) {
       return { data: null, error: 'Not authenticated.', connected: false };
     }
+
+    const targetType = params.targetType ?? params.targetTable ?? 'businesses';
 
     try {
       const response = await fetch('/api/admin/import/log', {
@@ -790,7 +862,7 @@ export const adminService = {
         },
         body: JSON.stringify({
           action: params.action,
-          targetTable: params.targetTable,
+          targetType,
           details: params.details ?? {},
         }),
       });
@@ -875,5 +947,126 @@ export const adminService = {
       error: null,
       connected: true,
     };
+  },
+
+  async assignBusinessOwnership(
+    businessId: string,
+    ownerEmail: string
+  ): Promise<ServiceResult<BusinessDiscoveryItem>> {
+    const token = await getAdminAccessToken();
+    if (!token) {
+      return { data: null, error: 'Admin sign-in required.', connected: false };
+    }
+
+    try {
+      const response = await fetch(
+        `/api/admin/businesses/${encodeURIComponent(businessId)}/ownership`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ ownerEmail: ownerEmail.trim().toLowerCase() }),
+        }
+      );
+      const body = await parseJsonSafe<{
+        ok?: boolean;
+        business?: Record<string, unknown>;
+        error?: string;
+      }>(response);
+
+      if (!response.ok || !body?.ok || !body.business) {
+        return {
+          data: null,
+          error: body?.error ?? `Ownership assignment failed (HTTP ${response.status}).`,
+          connected: true,
+        };
+      }
+      return { data: mapAdminBusinessRow(body.business), error: null, connected: true };
+    } catch {
+      return { data: null, error: 'Unable to reach admin ownership API.', connected: false };
+    }
+  },
+
+  async getPlatformOverview(): Promise<ServiceResult<AdminPlatformOverview>> {
+    const token = await getAdminAccessToken();
+    if (!token) {
+      return { data: null, error: 'Admin sign-in required.', connected: false };
+    }
+
+    try {
+      const response = await fetch('/api/admin/overview', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const body = await parseJsonSafe<AdminPlatformOverview & { ok?: boolean; error?: string }>(
+        response
+      );
+      if (!response.ok || !body?.ok) {
+        return {
+          data: null,
+          error: body?.error ?? `Failed to load platform governance metrics (HTTP ${response.status}).`,
+          connected: true,
+        };
+      }
+      return {
+        data: {
+          osmListingsCount: body.osmListingsCount ?? 0,
+          users: body.users ?? [],
+          liveQueueMonitor: body.liveQueueMonitor ?? [],
+          abuseSignals: body.abuseSignals ?? [],
+        },
+        error: null,
+        connected: true,
+      };
+    } catch {
+      return { data: null, error: 'Unable to reach admin overview endpoint.', connected: false };
+    }
+  },
+
+  async updateUserRole(userId: string, role: UserRole): Promise<ServiceResult<AdminUserSummary>> {
+    const token = await getAdminAccessToken();
+    if (!token) {
+      return { data: null, error: 'Admin sign-in required.', connected: false };
+    }
+
+    try {
+      const response = await fetch(`/api/admin/users/${encodeURIComponent(userId)}/role`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ role }),
+      });
+      const body = await parseJsonSafe<{
+        ok?: boolean;
+        user?: Record<string, unknown>;
+        error?: string;
+      }>(response);
+      if (!response.ok || !body?.ok || !body.user) {
+        return {
+          data: null,
+          error: body?.error ?? `Role update failed (HTTP ${response.status}).`,
+          connected: true,
+        };
+      }
+      const u = body.user;
+      return {
+        data: {
+          id: String(u.id),
+          fullName: toStringOrNull(u.full_name) ?? 'SmartQ Member',
+          email: toStringOrNull(u.email) ?? '',
+          role: (toStringOrNull(u.role) ?? 'customer') as UserRole,
+          isDemo: Boolean(u.is_demo),
+          createdAt: toStringOrNull(u.created_at) ?? new Date().toISOString(),
+        },
+        error: null,
+        connected: true,
+      };
+    } catch {
+      return { data: null, error: 'Unable to reach admin user-role endpoint.', connected: false };
+    }
   },
 };

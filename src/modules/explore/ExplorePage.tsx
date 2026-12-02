@@ -1,5 +1,5 @@
-import { List, Map as MapIcon, Search, X } from 'lucide-react';
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { Heart, List, Map as MapIcon, Search, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   BhopalServiceMap,
@@ -18,20 +18,23 @@ import {
   type HealthcareSubfilter,
   type ServiceCategoryId,
 } from '../../lib/categories';
+import { useSavedItems } from '../../lib/favorites';
 import { getLocalizedCategoryText } from '../../lib/i18n';
 import { RADIUS_OPTIONS, type RadiusOptionValue } from '../../lib/location';
 import type { RankedBusinessItem } from '../../lib/ranking';
 import { isSupabaseConfigured } from '../../lib/supabase';
 import { businessService, type DemoListingFilter } from '../../services';
 
-const PAGE_SIZE = 12;
+const LIST_PAGE_SIZE = 12;
+const MAP_PAGE_SIZE = 200;
 
 type ViewMode = 'list' | 'map';
 
 export function ExplorePage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const { isAuthenticated, profile } = useAuth();
-  const { location } = useLocationContext();
+  const { isAuthenticated, profile, user } = useAuth();
+  const { location, selectCustomLocation } = useLocationContext();
+  const { favoriteIds } = useSavedItems(user?.id);
   const { language, t } = useLanguage();
 
   const initialCategoryParam = searchParams.get('category');
@@ -49,6 +52,7 @@ export function ExplorePage() {
   const [healthcareSubfilter, setHealthcareSubfilter] = useState<HealthcareSubfilter>(initialSub);
   const [radiusKm, setRadiusKm] = useState<RadiusOptionValue>(null);
   const [demoFilter, setDemoFilter] = useState<DemoListingFilter>('all');
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>(initialView);
   const [page, setPage] = useState(1);
 
@@ -81,6 +85,9 @@ export function ExplorePage() {
     [appliedQuery, selectedCategory, healthcareSubfilter, viewMode, setSearchParams]
   );
 
+  const effectivePageSize = viewMode === 'map' || favoritesOnly ? MAP_PAGE_SIZE : LIST_PAGE_SIZE;
+  const effectivePage = viewMode === 'map' || favoritesOnly ? 1 : page;
+
   const fetchBusinesses = useCallback(async () => {
     setIsLoading(true);
     setErrorMessage(null);
@@ -93,8 +100,8 @@ export function ExplorePage() {
       localityName: location.source === 'locality' ? location.label : null,
       radiusKm,
       demoFilter,
-      page,
-      pageSize: PAGE_SIZE,
+      page: effectivePage,
+      pageSize: effectivePageSize,
     });
 
     if (!result.connected) {
@@ -128,12 +135,19 @@ export function ExplorePage() {
     location.source,
     radiusKm,
     demoFilter,
-    page,
+    effectivePage,
+    effectivePageSize,
   ]);
 
   useEffect(() => {
     void fetchBusinesses();
   }, [fetchBusinesses]);
+
+  const displayedItems = useMemo(() => {
+    if (!favoritesOnly) return items;
+    const favSet = new Set(favoriteIds);
+    return items.filter((item) => favSet.has(item.id));
+  }, [items, favoritesOnly, favoriteIds]);
 
   const handleSearchSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -175,10 +189,13 @@ export function ExplorePage() {
 
   const handleToggleView = (nextView: ViewMode) => {
     setViewMode(nextView);
+    if (nextView === 'list') {
+      setPage(1);
+    }
     syncUrlParams({ view: nextView });
   };
 
-  const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
+  const totalPages = Math.max(1, Math.ceil(totalCount / LIST_PAGE_SIZE));
   const firstName = profile?.full_name?.trim().split(/\s+/)[0] || null;
   const greetingLine = isAuthenticated && firstName
     ? language === 'hi'
@@ -360,6 +377,23 @@ export function ExplorePage() {
                 );
               })}
             </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setFavoritesOnly((prev) => !prev);
+                setPage(1);
+              }}
+              aria-pressed={favoritesOnly}
+              className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+                favoritesOnly
+                  ? 'border-rose-400/60 bg-rose-500/20 text-rose-300'
+                  : 'border-[var(--sq-border-subtle)] bg-[var(--sq-surface-soft)] text-[var(--sq-text-muted)] hover:text-[var(--sq-text-strong)]'
+              }`}
+            >
+              <Heart className={`h-3.5 w-3.5 ${favoritesOnly ? 'fill-current' : ''}`} aria-hidden="true" />
+              <span>Favourites{favoriteIds.length > 0 ? ` (${favoriteIds.length})` : ''}</span>
+            </button>
           </div>
         </div>
 
@@ -485,7 +519,11 @@ export function ExplorePage() {
         <span className="font-mono font-medium tabular-nums">
           {isLoading
             ? t('explore.loading')
-            : `${items.length} shown on page ${page}${totalCount > 0 ? ` · ${totalCount} total matched` : ''}`}
+            : favoritesOnly
+              ? `${displayedItems.length} favourite${displayedItems.length === 1 ? '' : 's'} shown`
+              : viewMode === 'map'
+                ? `${displayedItems.length} shown on map${totalCount > 0 ? ` · ${totalCount} total matched` : ''}`
+                : `${displayedItems.length} shown on page ${page}${totalCount > 0 ? ` · ${totalCount} total matched` : ''}`}
         </span>
         {selectedCategory ? (
           <span className="font-semibold text-[var(--sq-accent)]">
@@ -502,9 +540,17 @@ export function ExplorePage() {
       {viewMode === 'map' ? (
         <div className="sq-glass-card overflow-hidden p-1.5">
           <BhopalServiceMap
-            businesses={items}
+            businesses={displayedItems}
             center={location.coords}
             radiusKm={radiusKm}
+            isLoading={isLoading}
+            onUserLocated={(coords) =>
+              selectCustomLocation({
+                label: 'Current GPS Location',
+                coords,
+                localityId: null,
+              })
+            }
           />
         </div>
       ) : isLoading ? (
@@ -513,17 +559,21 @@ export function ExplorePage() {
             <div key={idx} className="sq-glass-card h-32 animate-pulse" />
           ))}
         </div>
-      ) : items.length === 0 ? (
+      ) : displayedItems.length === 0 ? (
         <section className="sq-glass-card p-6 sm:p-8 text-center space-y-3">
           <h2 className="text-base font-bold text-[var(--sq-text-strong)]">
-            {t('explore.noResultsTitle')}
+            {favoritesOnly ? 'No saved favourites matched' : t('explore.noResultsTitle')}
           </h2>
           <p className="text-sm text-[var(--sq-text-muted)] max-w-md mx-auto leading-relaxed">
-            {!isSupabaseConfigured
-              ? 'Connect Supabase and publish active records in public.businesses to populate Bhopal service discovery.'
-              : 'No active businesses matched your current search, category, or radius filter. Try expanding the radius to All or clearing filters.'}
+            {favoritesOnly
+              ? favoriteIds.length === 0
+                ? 'Tap the heart icon on any Bhopal business card or profile to save it to your favourites.'
+                : 'None of your saved favourites matched the active category, search, or radius filter.'
+              : !isSupabaseConfigured
+                ? 'Connect Supabase and publish active records in public.businesses to populate Bhopal service discovery.'
+                : 'No active businesses matched your current search, category, or radius filter. Try expanding the radius to All or clearing filters.'}
           </p>
-          {appliedQuery || selectedCategory || radiusKm !== null || demoFilter !== 'all' ? (
+          {appliedQuery || selectedCategory || radiusKm !== null || demoFilter !== 'all' || favoritesOnly ? (
             <div className="pt-1">
               <button
                 type="button"
@@ -534,6 +584,7 @@ export function ExplorePage() {
                   setHealthcareSubfilter('all');
                   setRadiusKm(null);
                   setDemoFilter('all');
+                  setFavoritesOnly(false);
                   setPage(1);
                   setSearchParams({}, { replace: true });
                 }}
@@ -546,14 +597,14 @@ export function ExplorePage() {
         </section>
       ) : (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          {items.map((business) => (
+          {displayedItems.map((business) => (
             <BusinessListCard key={business.id} business={business} />
           ))}
         </div>
       )}
 
-      {/* Pagination Controls */}
-      {isSupabaseConfigured && !errorMessage && (page > 1 || hasMore) ? (
+      {/* Pagination Controls (List Mode Only) */}
+      {viewMode === 'list' && !favoritesOnly && isSupabaseConfigured && !errorMessage && (page > 1 || hasMore) ? (
         <nav
           aria-label="Business results pagination"
           className="flex items-center justify-between gap-4 pt-3 border-t border-[var(--sq-border-subtle)]"

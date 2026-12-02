@@ -1,6 +1,6 @@
 {
   "name": "SmartQ 2.0",
   "description": "Modular queue management platform foundation powered by Supabase for Customer, Business Owner/Staff, and Admin workflows.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["geolocation", "microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

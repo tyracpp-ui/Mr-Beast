@@ -21,6 +21,7 @@ import {
 import { isSupabaseConfigured } from '../../lib/supabase';
 import {
   orderService,
+  ownerService,
   realtimeService,
   type BusinessDiscoveryItem,
   type OrderRecord,
@@ -61,9 +62,10 @@ export function BusinessOrdersPage({ business }: BusinessOrdersPageProps) {
       return;
     }
 
-    const [ordersRes, productsRes] = await Promise.all([
+    const [ordersRes, productsRes, dashRes] = await Promise.all([
       orderService.getBusinessOrders(business.id),
       orderService.getOwnerProducts(business.id),
+      ownerService.getBusinessDashboard(business.id, 90),
     ]);
 
     if (ordersRes.error) {
@@ -74,9 +76,19 @@ export function BusinessOrdersPage({ business }: BusinessOrdersPageProps) {
       setErrorMessage(null);
     }
 
+    const customerNameByOrderId = new Map<string, string>();
+    if (!dashRes.error && dashRes.data?.recentOrders) {
+      for (const ro of dashRes.data.recentOrders) {
+        if (ro.customer_name) {
+          customerNameByOrderId.set(ro.id, ro.customer_name);
+        }
+      }
+    }
+
     const addressParts = [business.address, business.locality, business.city].filter(Boolean);
     const enrichedOrders = (ordersRes.data ?? []).map((o) => ({
       ...o,
+      customer_name: o.customer_name ?? customerNameByOrderId.get(o.id) ?? null,
       business_name: business.name,
       business_slug: business.slug,
       business_address: addressParts.length > 0 ? addressParts.join(', ') : null,
@@ -124,6 +136,29 @@ export function BusinessOrdersPage({ business }: BusinessOrdersPageProps) {
       orders.filter((o) => o.order_status !== 'completed' && o.order_status !== 'cancelled').length,
     [orders]
   );
+
+  const revenueStats = useMemo(() => {
+    let paidRevenue = 0;
+    let paidCount = 0;
+    let pendingAmount = 0;
+    let pendingCount = 0;
+    for (const o of orders) {
+      if (o.order_status === 'cancelled') continue;
+      if (o.payment_status === 'paid') {
+        paidRevenue += o.total_amount;
+        paidCount += 1;
+      } else if (o.payment_status === 'pending') {
+        pendingAmount += o.total_amount;
+        pendingCount += 1;
+      }
+    }
+    return {
+      paidRevenue: Math.round(paidRevenue * 100) / 100,
+      paidCount,
+      pendingAmount: Math.round(pendingAmount * 100) / 100,
+      pendingCount,
+    };
+  }, [orders]);
 
   const handleUpdateOrder = async (
     orderId: string,
@@ -290,6 +325,42 @@ export function BusinessOrdersPage({ business }: BusinessOrdersPageProps) {
         {/* INCOMING ORDERS TAB */}
         {activeTab === 'orders' ? (
           <div className="space-y-4">
+            <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+              <div className="sq-pastel-teal rounded-2xl border p-3.5">
+                <dt className="text-xs font-medium text-[var(--sq-text-muted)]">
+                  Verified Paid Revenue
+                </dt>
+                <dd className="mt-1 text-lg font-extrabold font-mono tabular-nums text-[var(--sq-text-strong)]">
+                  {formatCurrencyAmount(revenueStats.paidRevenue)}
+                </dd>
+                <p className="text-[11px] font-mono text-[var(--sq-text-muted)]">
+                  {revenueStats.paidCount} paid order{revenueStats.paidCount === 1 ? '' : 's'}
+                </p>
+              </div>
+              <div className="sq-pastel-peach rounded-2xl border p-3.5">
+                <dt className="text-xs font-medium text-[var(--sq-text-muted)]">
+                  Pending Collection
+                </dt>
+                <dd className="mt-1 text-lg font-extrabold font-mono tabular-nums text-[var(--sq-warn-text)]">
+                  {formatCurrencyAmount(revenueStats.pendingAmount)}
+                </dd>
+                <p className="text-[11px] font-mono text-[var(--sq-text-muted)]">
+                  {revenueStats.pendingCount} unpaid order{revenueStats.pendingCount === 1 ? '' : 's'}
+                </p>
+              </div>
+              <div className="sq-pastel-lavender rounded-2xl border p-3.5 col-span-2 sm:col-span-1">
+                <dt className="text-xs font-medium text-[var(--sq-text-muted)]">
+                  Total Non-Cancelled
+                </dt>
+                <dd className="mt-1 text-lg font-extrabold font-mono tabular-nums text-[var(--sq-text-strong)]">
+                  {revenueStats.paidCount + revenueStats.pendingCount}
+                </dd>
+                <p className="text-[11px] font-mono text-[var(--sq-text-muted)]">
+                  {activeOrderCount} active now
+                </p>
+              </div>
+            </dl>
+
             <div className="flex flex-wrap items-center gap-1.5">
               {(
                 [
@@ -345,6 +416,16 @@ export function BusinessOrdersPage({ business }: BusinessOrdersPageProps) {
                             <span className="font-mono font-bold text-[var(--sq-text-strong)]">
                               Bill #{billNo}
                             </span>
+                            {order.customer_name ? (
+                              <>
+                                <span className="text-[var(--sq-text-subtle)]" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span className="font-semibold text-[var(--sq-text-strong)]">
+                                  {order.customer_name}
+                                </span>
+                              </>
+                            ) : null}
                             <span className="text-[var(--sq-text-subtle)]" aria-hidden="true">
                               ·
                             </span>

@@ -11,6 +11,10 @@ import {
   type Coordinates,
   type RadiusOptionValue,
 } from '../lib/location';
+import {
+  isOpenStreetMapSourceLike,
+  resolveBusinessVerificationAndBookingFlags,
+} from '../lib/osmSafety';
 import { clampPriorityRatio, DEFAULT_PRIORITY_RATIO } from '../lib/priority';
 import { rankHealthcareBusinesses, type RankedBusinessItem } from '../lib/ranking';
 import { getSupabaseClient, sanitizeSupabaseError } from '../lib/supabase';
@@ -62,28 +66,52 @@ export function isEnumStatusInputError(message: string | null | undefined): bool
   );
 }
 
+function sanitizeSafeHttpUrl(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function extractSafePhotos(raw: Record<string, unknown>): string[] {
+  const urls = new Set<string>();
+  const add = (candidate: unknown) => {
+    const safe = sanitizeSafeHttpUrl(candidate);
+    if (safe) urls.add(safe);
+  };
+  if (Array.isArray(raw.photos)) {
+    for (const item of raw.photos) {
+      if (typeof item === 'string') {
+        add(item);
+      } else if (item && typeof item === 'object') {
+        const obj = item as Record<string, unknown>;
+        add(obj.url ?? obj.src ?? obj.image_url);
+      }
+    }
+  }
+  for (const key of ['cover_image_url', 'image_url', 'photo_url', 'logo_url', 'banner_url']) {
+    add(raw[key]);
+  }
+  return Array.from(urls).slice(0, 12);
+}
+
 export function mapBusinessRow(raw: Record<string, unknown>): BusinessDiscoveryItem {
-  const businessStatus = toStringOrNull(raw.status)?.toLowerCase() ?? null;
-  const verificationStatus = toStringOrNull(raw.verification_status) ?? businessStatus;
+  const flags = resolveBusinessVerificationAndBookingFlags(raw);
   const dataSource = toStringOrNull(raw.data_source);
   const name = toStringOrNull(raw.name) ?? 'Unnamed Business';
   const isDemo =
     toBoolean(raw.is_demo, false) ||
     (dataSource?.toLowerCase() ?? '') === DEMO_DATA_SOURCE_MARKER ||
-    (verificationStatus?.toLowerCase() ?? '') === 'demo_sandbox' ||
+    (flags.verification_status?.toLowerCase() ?? '') === 'demo_sandbox' ||
     name.toLowerCase().startsWith('[demo]');
-
-  const isVerified =
-    typeof raw.is_verified === 'boolean'
-      ? raw.is_verified
-      : verificationStatus?.toLowerCase() === 'verified' ||
-        verificationStatus?.toLowerCase() === 'approved' ||
-        businessStatus === 'verified' ||
-        businessStatus === 'bookable';
-
-  const isActive = businessStatus
-    ? (PUBLIC_BUSINESS_STATUSES_FULL as readonly string[]).includes(businessStatus)
-    : true;
 
   const lat = toNumberOrNull(raw.lat ?? raw.latitude);
   const lng = toNumberOrNull(raw.lng ?? raw.longitude);
@@ -96,18 +124,26 @@ export function mapBusinessRow(raw: Record<string, unknown>): BusinessDiscoveryI
     typeof raw.opening_hours === 'object' &&
     !Array.isArray(raw.opening_hours)
   ) {
-    const entries = Object.entries(raw.opening_hours as Record<string, unknown>)
-      .filter(([, val]) => typeof val === 'string' && val.trim().length > 0)
-      .map(([k, val]) => [k, (val as string).trim()] as const);
+    const entries: Array<[string, string]> = [];
+    for (const [k, val] of Object.entries(raw.opening_hours as Record<string, unknown>)) {
+      if (typeof val === 'string' && val.trim().length > 0) {
+        entries.push([k, val.trim()]);
+      } else if (val && typeof val === 'object' && !Array.isArray(val)) {
+        const obj = val as Record<string, unknown>;
+        const open = typeof obj.open === 'string' ? obj.open.trim() : '';
+        const close = typeof obj.close === 'string' ? obj.close.trim() : '';
+        if (open && close) {
+          entries.push([k, `${open} - ${close}`]);
+        }
+      }
+    }
     if (entries.length > 0) {
       openingHours = Object.fromEntries(entries);
     }
   }
 
   const isOsmUnverified =
-    !isVerified &&
-    businessStatus === 'unverified' &&
-    (dataSource?.toLowerCase() ?? '') === 'openstreetmap_overpass';
+    flags.isOsm || (!flags.is_verified && flags.status === 'unverified');
 
   return {
     id: String(raw.id),
@@ -125,20 +161,17 @@ export function mapBusinessRow(raw: Record<string, unknown>): BusinessDiscoveryI
     phone: isOsmUnverified
       ? null
       : toStringOrNull(raw.public_phone ?? raw.phone ?? raw.contact_phone),
+    email: isOsmUnverified ? null : toStringOrNull(raw.public_email ?? raw.email ?? raw.contact_email),
+    website: sanitizeSafeHttpUrl(raw.website ?? raw.website_url),
+    photos: extractSafePhotos(raw),
     opening_hours: openingHours,
-    is_verified: isVerified,
-    verification_status: verificationStatus,
-    status: businessStatus,
+    is_verified: flags.is_verified,
+    verification_status: flags.verification_status,
+    status: flags.status,
     data_source: dataSource,
     is_demo: isDemo,
-    is_active: isActive,
-    supports_smartq_booking:
-      isOsmUnverified || businessStatus === 'unverified'
-        ? false
-        : toBoolean(
-            raw.booking_enabled ?? raw.supports_smartq_booking ?? raw.is_booking_enabled,
-            false
-          ),
+    is_active: flags.is_active,
+    supports_smartq_booking: flags.supports_smartq_booking,
     queue_paused: toBoolean(raw.queue_paused, false),
     no_show_grace_minutes: Math.max(1, Math.floor(toNumberOrNull(raw.no_show_grace_minutes) ?? 5)),
     priority_enabled: toBoolean(raw.priority_enabled, true),
@@ -148,7 +181,7 @@ export function mapBusinessRow(raw: Record<string, unknown>): BusinessDiscoveryI
       Math.floor(toNumberOrNull(raw.consecutive_priority_served) ?? 0)
     ),
     public_display_enabled: toBoolean(raw.public_display_enabled, true),
-    average_rating: toNumberOrNull(raw.average_rating ?? raw.rating),
+    average_rating: toNumberOrNull(raw.average_rating ?? raw.rating_avg ?? raw.rating),
     review_count: Math.max(0, Math.floor(toNumberOrNull(raw.review_count ?? raw.reviews_count) ?? 0)),
     active_services_count: Math.max(
       0,
@@ -191,11 +224,12 @@ function mapReviewRow(raw: Record<string, unknown>): BusinessReviewItem {
   return {
     id: String(raw.id),
     business_id: String(raw.business_id),
-    user_id: toStringOrNull(raw.user_id),
+    user_id: toStringOrNull(raw.user_id ?? raw.customer_id),
     author_name: toStringOrNull(raw.author_name ?? raw.reviewer_name),
     rating: Math.min(5, Math.max(1, toNumberOrNull(raw.rating) ?? 0)),
     comment: toStringOrNull(raw.comment ?? raw.review_text ?? raw.content),
-    is_visible: toBoolean(raw.is_visible, true),
+    is_visible:
+      typeof raw.is_hidden === 'boolean' ? !raw.is_hidden : toBoolean(raw.is_visible, true),
     created_at: toStringOrNull(raw.created_at),
   };
 }
@@ -227,11 +261,12 @@ export interface SearchBusinessesParams {
 
 export function isOsmUnverifiedBusiness(
   business:
-    | Pick<BusinessDiscoveryItem, 'data_source' | 'status' | 'is_verified'>
+    | Pick<BusinessDiscoveryItem, 'data_source' | 'status' | 'is_verified' | 'verification_status'>
     | null
     | undefined
 ): boolean {
   if (!business) return false;
+  if (isOpenStreetMapSourceLike(business)) return true;
   return (
     !business.is_verified &&
     (business.status ?? '').toLowerCase() === 'unverified' &&
@@ -349,7 +384,7 @@ export const businessService = {
   ): Promise<ServiceResult<PaginatedResult<RankedBusinessItem>>> {
     const client = getSupabaseClient();
     const page = Math.max(1, params.page ?? 1);
-    const pageSize = Math.min(24, Math.max(1, params.pageSize ?? 12));
+    const pageSize = Math.min(250, Math.max(1, params.pageSize ?? 12));
 
     if (!client) {
       return {
@@ -542,13 +577,13 @@ export const businessService = {
       };
     }
 
-    const runProfileQuery = async (statuses: readonly string[]) =>
-      client
-        .from('businesses')
-        .select('*')
-        .eq(key, value)
-        .in('status', [...statuses])
-        .maybeSingle();
+    const runProfileQuery = async (statuses: readonly string[], caseInsensitive = false) => {
+      const q = client.from('businesses').select('*').in('status', [...statuses]);
+      if (caseInsensitive && key === 'slug') {
+        return q.ilike('slug', value).maybeSingle();
+      }
+      return q.eq(key, value).maybeSingle();
+    };
 
     let { data: businessRow, error: businessError } = await runProfileQuery(cachedStatusFilterList);
 
@@ -561,6 +596,13 @@ export const businessService = {
       const retry = await runProfileQuery(cachedStatusFilterList);
       businessRow = retry.data;
       businessError = retry.error;
+    }
+
+    if (!businessError && !businessRow && key === 'slug') {
+      const ciRetry = await runProfileQuery(cachedStatusFilterList, true);
+      if (!ciRetry.error && ciRetry.data) {
+        businessRow = ciRetry.data;
+      }
     }
 
     if (businessError) {
@@ -576,7 +618,38 @@ export const businessService = {
     }
 
     if (!businessRow) {
-      // Fallback for sanitized unverified OpenStreetMap directory listings (non-bookable)
+      // Fallback 1: unified sanitized public business profile API (handles both published + OSM listings)
+      try {
+        const publicRes = await fetch(`/api/public/business/${encodeURIComponent(value)}`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        });
+        if (publicRes.ok) {
+          const payload = (await publicRes.json()) as {
+            ok?: boolean;
+            business?: Record<string, unknown> | null;
+            services?: Record<string, unknown>[];
+            counters?: Record<string, unknown>[];
+            reviews?: Record<string, unknown>[];
+            products?: Record<string, unknown>[];
+          };
+          if (payload.ok && payload.business) {
+            return {
+              status: 'ok',
+              business: mapBusinessRow(payload.business),
+              services: Array.isArray(payload.services) ? payload.services.map(mapServiceRow) : [],
+              counters: Array.isArray(payload.counters) ? payload.counters.map(mapCounterRow) : [],
+              reviews: Array.isArray(payload.reviews) ? payload.reviews.map(mapReviewRow) : [],
+              products: Array.isArray(payload.products) ? payload.products.map(mapProductRow) : [],
+              errorMessage: null,
+            };
+          }
+        }
+      } catch {
+        // Fall through to legacy OSM endpoint
+      }
+
+      // Fallback 2: sanitized unverified OpenStreetMap directory listings (non-bookable)
       try {
         const osmRes = await fetch(`/api/public/osm-businesses/${encodeURIComponent(value)}`, {
           method: 'GET',
@@ -616,8 +689,9 @@ export const businessService = {
     }
 
     const business = mapBusinessRow(businessRow as Record<string, unknown>);
+    const isOsmListingRow = isOpenStreetMapSourceLike(business);
 
-    if (!business.is_active && !isOsmUnverifiedBusiness(business)) {
+    if (!business.is_active && !isOsmUnverifiedBusiness(business) && !isOsmListingRow) {
       return {
         status: 'disabled',
         business,
@@ -626,6 +700,18 @@ export const businessService = {
         reviews: [],
         products: [],
         errorMessage: 'This business profile is currently inactive or disabled.',
+      };
+    }
+
+    if (isOsmListingRow) {
+      return {
+        status: 'ok',
+        business,
+        services: [],
+        counters: [],
+        reviews: [],
+        products: [],
+        errorMessage: null,
       };
     }
 
@@ -646,7 +732,7 @@ export const businessService = {
         .from('reviews')
         .select('*')
         .eq('business_id', business.id)
-        .eq('is_visible', true)
+        .eq('is_hidden', false)
         .order('created_at', { ascending: false })
         .limit(20),
       client
@@ -682,6 +768,75 @@ export const businessService = {
       reviews,
       products,
       errorMessage: null,
+    };
+  },
+
+  /**
+   * Submits a validated customer review (1–5 stars + optional comment) to `public.reviews`
+   * under the signed-in user's RLS session.
+   */
+  async submitBusinessReview(params: {
+    businessId: string;
+    userId: string;
+    authorName?: string | null;
+    rating: number;
+    comment?: string | null;
+  }): Promise<ServiceResult<BusinessReviewItem>> {
+    const client = getSupabaseClient();
+    if (!client) {
+      return { data: null, error: NOT_CONNECTED_ERROR, connected: false };
+    }
+
+    const cleanRating = Math.round(Number(params.rating));
+    if (!Number.isFinite(cleanRating) || cleanRating < 1 || cleanRating > 5) {
+      return { data: null, error: 'Please select a star rating between 1 and 5.', connected: true };
+    }
+
+    const cleanComment = (params.comment ?? '').trim().slice(0, 1000) || null;
+
+    let res = await client
+      .from('reviews')
+      .insert({
+        business_id: params.businessId,
+        customer_id: params.userId,
+        rating: cleanRating,
+        comment: cleanComment,
+        is_hidden: false,
+      })
+      .select('*')
+      .single();
+
+    if (
+      res.error &&
+      (res.error.code === 'PGRST204' ||
+        res.error.code === '42703' ||
+        res.error.message.toLowerCase().includes('customer_id') ||
+        res.error.message.toLowerCase().includes('is_hidden'))
+    ) {
+      res = await client
+        .from('reviews')
+        .insert({
+          business_id: params.businessId,
+          user_id: params.userId,
+          rating: cleanRating,
+          comment: cleanComment,
+        })
+        .select('*')
+        .single();
+    }
+
+    if (res.error) {
+      return {
+        data: null,
+        error: sanitizeSupabaseError(res.error.message),
+        connected: true,
+      };
+    }
+
+    return {
+      data: mapReviewRow(res.data as Record<string, unknown>),
+      error: null,
+      connected: true,
     };
   },
 };

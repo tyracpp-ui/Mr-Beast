@@ -1,7 +1,9 @@
-import { ChevronRight, FlaskConical, MapPin } from 'lucide-react';
+import { ChevronRight, FlaskConical, Heart, MapPin } from 'lucide-react';
 import { Link } from 'react-router-dom';
+import { useAuth } from '../contexts/AuthContext';
 import { formatCategoryLabel } from '../lib/categories';
 import { isDemoBusiness } from '../lib/demo';
+import { useSavedItems } from '../lib/favorites';
 import { formatDistanceKm, hasValidCoordinates } from '../lib/location';
 import type { RankedBusinessItem } from '../lib/ranking';
 import { isOsmUnverifiedBusiness } from '../services/businessService';
@@ -11,6 +13,10 @@ interface BusinessListCardProps {
 }
 
 export function BusinessListCard({ business }: BusinessListCardProps) {
+  const { user } = useAuth();
+  const { isFavorite, toggleFavorite } = useSavedItems(user?.id);
+  const favorited = isFavorite(business.id);
+
   const profileUrl = business.slug
     ? `/shop/${encodeURIComponent(business.slug)}`
     : `/business-profile/${encodeURIComponent(business.id)}`;
@@ -31,7 +37,7 @@ export function BusinessListCard({ business }: BusinessListCardProps) {
       to={profileUrl}
       className="sq-theme-card sq-theme-card-interactive group block rounded-3xl border p-5 sm:p-6 transition-all duration-200 hover:-translate-y-0.5 active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--sq-accent)]"
     >
-      <div className="flex items-start justify-between gap-4">
+      <div className="flex items-start justify-between gap-3">
         <div className="space-y-2 min-w-0 flex-1">
           <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
             <h3 className="text-base sm:text-[17px] font-bold text-[var(--sq-text-strong)] group-hover:text-[var(--sq-accent)] transition-colors truncate max-w-full">
@@ -58,7 +64,7 @@ export function BusinessListCard({ business }: BusinessListCardProps) {
                 isDemo
                   ? 'text-[var(--sq-warn-text)] font-semibold'
                   : isOsmUnverified
-                    ? 'text-[var(--sq-warn-text)] font-semibold'
+                    ? 'text-[var(--sq-text-subtle)] font-semibold'
                     : business.is_verified
                       ? 'text-[var(--sq-accent)] font-semibold'
                       : 'text-[var(--sq-text-subtle)]'
@@ -67,10 +73,10 @@ export function BusinessListCard({ business }: BusinessListCardProps) {
               {isDemo
                 ? 'Demo Sandbox Listing'
                 : isOsmUnverified
-                  ? 'OpenStreetMap — Unverified'
+                  ? 'Map Listing'
                   : business.is_verified
                     ? 'Verified'
-                    : 'Unverified'}
+                    : 'Map Listing'}
             </span>
             {business.is_verified && business.supports_smartq_booking ? (
               <>
@@ -133,12 +139,32 @@ export function BusinessListCard({ business }: BusinessListCardProps) {
           ) : null}
         </div>
 
-        <span
-          className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-[var(--sq-accent-soft)] text-[var(--sq-accent)] border border-[var(--sq-accent-border)] group-hover:bg-[image:var(--sq-btn-gradient)] group-hover:text-[var(--sq-btn-text)] group-hover:border-transparent transition-all mt-0.5"
-          aria-hidden="true"
-        >
-          <ChevronRight className="h-4 w-4" />
-        </span>
+        <div className="flex items-center gap-2 shrink-0 mt-0.5">
+          <button
+            type="button"
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              toggleFavorite(business.id);
+            }}
+            aria-pressed={favorited}
+            aria-label={favorited ? `Remove ${business.name} from favourites` : `Save ${business.name} to favourites`}
+            className={`inline-flex h-10 w-10 items-center justify-center rounded-2xl border transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--sq-accent)] ${
+              favorited
+                ? 'border-rose-400/50 bg-rose-500/15 text-rose-400'
+                : 'border-[var(--sq-border)] bg-[var(--sq-surface-soft)] text-[var(--sq-text-muted)] hover:text-rose-400 hover:border-rose-400/40'
+            }`}
+          >
+            <Heart className={`h-4 w-4 ${favorited ? 'fill-current' : ''}`} aria-hidden="true" />
+          </button>
+
+          <span
+            className="inline-flex h-10 w-10 items-center justify-center rounded-2xl bg-[var(--sq-accent-soft)] text-[var(--sq-accent)] border border-[var(--sq-accent-border)] group-hover:bg-[image:var(--sq-btn-gradient)] group-hover:text-[var(--sq-btn-text)] group-hover:border-transparent transition-all"
+            aria-hidden="true"
+          >
+            <ChevronRight className="h-4 w-4" />
+          </span>
+        </div>
       </div>
     </Link>
   );

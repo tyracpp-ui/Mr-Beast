@@ -86,7 +86,7 @@ export function DigitalTokenCard3D({
     : hasRealBusiness
       ? liveBusiness?.is_verified
         ? t('shop.statusOpen')
-        : 'OpenStreetMap — Unverified'
+        : 'Map Listing'
       : mode === 'auth'
         ? 'SmartQ Digital Queue Pass'
         : t('landing.phone.visualPreview');
@@ -109,8 +109,8 @@ export function DigitalTokenCard3D({
     : hasRealBusiness && liveBusiness
       ? liveBusiness.supports_smartq_booking
         ? 'QR'
-        : 'DIR'
-      : 'SQ-01';
+        : 'MAP'
+      : 'LIVE';
 
   const statusText = hasRealUserToken && liveToken
     ? getLocalizedTokenStatusLabel(language, liveToken.token.status)
@@ -133,7 +133,7 @@ export function DigitalTokenCard3D({
     : hasRealBusiness && liveBusiness
       ? liveBusiness.supports_smartq_booking
         ? t('shop.joinQueueTitle')
-        : 'OpenStreetMap — Unverified'
+        : 'Map Listing'
       : 'Live ETA Sync';
 
   const aheadOrServingText = hasRealUserToken && liveToken

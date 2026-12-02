@@ -1,4 +1,4 @@
-import { buildFairWaitingOrder } from './priority';
+import { buildFairWaitingOrder } from './priority.ts';
 import type {
   BusinessCounterItem,
   EtaAvailability,
@@ -7,7 +7,7 @@ import type {
   QueueTokenRecord,
   QueueTokenStatus,
   TokenEtaDetails,
-} from '../services/types';
+} from '../services/types.ts';
 
 export const DEFAULT_SERVICE_DURATION_MIN = 10;
 export const MIN_VALID_DURATION_MIN = 1;
@@ -270,7 +270,8 @@ function estimateRemainingMinutesForCalledToken(
 }
 
 /**
- * Finds the privacy-safe `display_token` currently being served (never exposes customer PII).
+ * Finds the privacy-safe `display_token` strictly being served (`status === 'serving'`).
+ * Never exposes customer PII or substitutes non-serving tokens when no token is actively serving.
  */
 export function resolveNowServingDisplayToken(
   tokens: ReadonlyArray<QueueTokenRecord>
@@ -286,18 +287,55 @@ export function resolveNowServingDisplayToken(
     return serving[0].display_token;
   }
 
-  const called = tokens
-    .filter((t) => t.status === 'called' || t.status === 'recalled')
-    .sort((a, b) => {
-      const aMs = Date.parse(a.called_at ?? a.created_at);
-      const bMs = Date.parse(b.called_at ?? b.created_at);
-      return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0);
-    });
-  if (called.length > 0) {
-    return called[0].display_token;
-  }
-
   return null;
+}
+
+export type QueueCrowdLevel = 'quiet' | 'moderate' | 'busy';
+
+export interface QueueCrowdSummary {
+  level: QueueCrowdLevel;
+  label: string;
+  description: string;
+  toneClass: string;
+}
+
+/**
+ * Computes a truthful queue crowd-level indicator strictly from active waiting tokens
+ * divided by available counter capacity.
+ */
+export function getQueueCrowdLevel(
+  waitingCount: number,
+  activeCountersCount: number
+): QueueCrowdSummary {
+  const safeWaiting = Math.max(0, Math.floor(waitingCount));
+  const capacity = Math.max(1, Math.floor(activeCountersCount || 1));
+  const perCounter = safeWaiting / capacity;
+
+  if (perCounter <= 2) {
+    return {
+      level: 'quiet',
+      label: 'Quiet Queue',
+      description: 'Short or minimal wait expected right now',
+      toneClass:
+        'border-[var(--sq-success-border)] bg-[var(--sq-success-bg)] text-[var(--sq-success-text)]',
+    };
+  }
+  if (perCounter <= 6) {
+    return {
+      level: 'moderate',
+      label: 'Moderate Crowd',
+      description: 'Steady queue movement across active counters',
+      toneClass:
+        'border-[var(--sq-warn-border)] bg-[var(--sq-warn-bg)] text-[var(--sq-warn-text)]',
+    };
+  }
+  return {
+    level: 'busy',
+    label: 'Busy Queue',
+    description: 'Higher wait time than usual due to active demand',
+    toneClass:
+      'border-[var(--sq-danger-border)] bg-[var(--sq-danger-bg)] text-[var(--sq-danger-text)]',
+  };
 }
 
 export interface CalculateSmartTokenEtaParams {
