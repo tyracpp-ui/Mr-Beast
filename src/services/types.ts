@@ -1,3 +1,10 @@
+import type {
+  BusinessMediaAsset,
+  DataQualityStatus,
+  OperatingHourEntry,
+  PublicServiceCatalogItem,
+} from '../lib/businessQualityEngine.ts';
+
 export type UserRole = 'customer' | 'business_owner' | 'staff' | 'admin';
 
 export type PublicSignupRole = 'customer' | 'business_owner';
@@ -94,15 +101,35 @@ export interface BusinessDiscoveryItem {
   description: string | null;
   address: string | null;
   locality: string | null;
+  neighbourhood?: string | null;
   ward?: string | null;
   city: string | null;
+  pin_code?: string | null;
   lat: number | null;
   lng: number | null;
+  location_accuracy?: 'verified_branch_pin' | 'verified_osm_poi' | 'unverified_missing' | null;
+  map_url?: string | null;
   phone: string | null;
+  secondary_phone?: string | null;
   email?: string | null;
+  whatsapp_number?: string | null;
   website?: string | null;
+  logo_url?: string | null;
+  cover_image_url?: string | null;
   photos?: string[];
   opening_hours: Record<string, string> | string | null;
+  opening_hours_verified?: boolean;
+  operating_hours?: OperatingHourEntry[];
+  public_services?: PublicServiceCatalogItem[];
+  facilities?: string[];
+  specializations?: string[];
+  accessibility_info?: string | null;
+  media_assets?: BusinessMediaAsset[];
+  source_url?: string | null;
+  data_collected_at?: string | null;
+  quality_status?: DataQualityStatus | null;
+  data_confidence_score?: number | null;
+  last_verified_at?: string | null;
   is_verified: boolean;
   verification_status: string | null;
   status?: string | null;

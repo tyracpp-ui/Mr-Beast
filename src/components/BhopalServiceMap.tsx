@@ -3,17 +3,21 @@ import 'leaflet/dist/leaflet.css';
 import { Crosshair, Layers, LocateFixed, Maximize2, RotateCcw, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import {
+  evaluateOpenNowIst,
+  isVerifiedBhopalCoordinate,
+} from '../lib/businessQualityEngine';
 import { formatCategoryLabel } from '../lib/categories';
 import {
   BHOPAL_CENTER,
   GeolocationRequestError,
   formatDistanceKm,
-  hasValidCoordinates,
   requestBrowserGeolocation,
   type Coordinates,
   type GeolocationErrorCode,
   type RadiusOptionValue,
 } from '../lib/location';
+import { isPublicDirectorySourceLike } from '../lib/osmSafety';
 import type { RankedBusinessItem } from '../lib/ranking';
 import { isOsmUnverifiedBusiness } from '../services/businessService';
 
@@ -122,7 +126,7 @@ export function BhopalServiceMap({
   const [liveUserCoords, setLiveUserCoords] = useState<Coordinates | null>(null);
 
   const mappableBusinesses = useMemo(
-    () => businesses.filter((b) => hasValidCoordinates(b.lat, b.lng)),
+    () => businesses.filter((b) => isVerifiedBhopalCoordinate(b.lat, b.lng)),
     [businesses]
   );
 
@@ -260,8 +264,10 @@ export function BhopalServiceMap({
       const lng = business.lng as number;
       const isRecommended = Boolean(business.ranking?.isRecommended);
       const isMapListing = isOsmUnverifiedBusiness(business);
+      const isPublicDirectory =
+        !business.is_verified && isPublicDirectorySourceLike(business);
 
-      const variant: PinVariant = isRecommended && !isMapListing
+      const variant: PinVariant = isRecommended && !isMapListing && !isPublicDirectory
         ? 'recommended'
         : business.is_verified && !isMapListing
           ? 'verified'
@@ -276,7 +282,7 @@ export function BhopalServiceMap({
       // Strictly DOM APIs (textContent) for XSS-safe popup rendering
       const popupRoot = document.createElement('div');
       popupRoot.style.minWidth = '210px';
-      popupRoot.style.maxWidth = '260px';
+      popupRoot.style.maxWidth = '265px';
       popupRoot.style.fontFamily = 'Plus Jakarta Sans, system-ui, sans-serif';
 
       const titleEl = document.createElement('div');
@@ -289,10 +295,10 @@ export function BhopalServiceMap({
 
       const metaParts = [
         formatCategoryLabel(business.category),
-        isMapListing
-          ? 'Map Listing'
-          : business.is_verified
-            ? 'Verified'
+        business.is_verified && !isMapListing
+          ? 'Verified Partner'
+          : isPublicDirectory
+            ? 'Unverified Directory'
             : 'Map Listing',
       ];
       const formattedDist = formatDistanceKm(business.distanceKm);
@@ -307,14 +313,32 @@ export function BhopalServiceMap({
       metaEl.style.marginTop = '4px';
       popupRoot.appendChild(metaEl);
 
-      const localityText = [business.locality, business.address].filter(Boolean).join(' — ');
+      const localityText = [business.locality, business.pin_code, business.address]
+        .filter(Boolean)
+        .join(' — ');
       if (localityText) {
         const addrEl = document.createElement('div');
-        addrEl.textContent = localityText.length > 90 ? `${localityText.slice(0, 87)}...` : localityText;
+        addrEl.textContent = localityText.length > 96 ? `${localityText.slice(0, 93)}...` : localityText;
         addrEl.style.fontSize = '11px';
         addrEl.style.color = '#6b7280';
         addrEl.style.marginTop = '3px';
         popupRoot.appendChild(addrEl);
+      }
+
+      if (business.opening_hours_verified && business.operating_hours?.length) {
+        const openNow = evaluateOpenNowIst(business.operating_hours);
+        const hrsEl = document.createElement('div');
+        hrsEl.textContent = openNow.label;
+        hrsEl.style.fontSize = '11px';
+        hrsEl.style.fontWeight = '600';
+        hrsEl.style.color =
+          openNow.status === 'open'
+            ? '#059669'
+            : openNow.status === 'break'
+              ? '#b45309'
+              : '#6b7280';
+        hrsEl.style.marginTop = '4px';
+        popupRoot.appendChild(hrsEl);
       }
 
       if (business.average_rating !== null && business.review_count > 0) {
@@ -329,7 +353,7 @@ export function BhopalServiceMap({
         popupRoot.appendChild(ratingEl);
       }
 
-      if (isRecommended && !isMapListing) {
+      if (isRecommended && !isMapListing && !isPublicDirectory) {
         const recEl = document.createElement('div');
         recEl.textContent = 'SmartQ Recommended';
         recEl.style.fontSize = '11px';
@@ -337,9 +361,11 @@ export function BhopalServiceMap({
         recEl.style.color = '#059669';
         recEl.style.marginTop = '4px';
         popupRoot.appendChild(recEl);
-      } else if (isMapListing || !business.supports_smartq_booking) {
+      } else if (isMapListing || isPublicDirectory || !business.supports_smartq_booking) {
         const noteEl = document.createElement('div');
-        noteEl.textContent = 'Booking disabled · Map discovery only';
+        noteEl.textContent = isPublicDirectory
+          ? 'Booking disabled · Unverified directory listing'
+          : 'Booking disabled · Map discovery only';
         noteEl.style.fontSize = '10.5px';
         noteEl.style.color = '#6b7280';
         noteEl.style.marginTop = '4px';
@@ -605,8 +631,10 @@ export function BhopalServiceMap({
         <div className="px-4 py-2.5 border-t border-[var(--sq-border)] bg-[var(--sq-surface-soft)] flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--sq-text-muted)]">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <span className="font-mono tabular-nums font-semibold text-[var(--sq-text)]">
-              {mappableBusinesses.length} mapped listing{mappableBusinesses.length === 1 ? '' : 's'}
-              {unmappedCount > 0 ? ` · ${unmappedCount} without coordinates` : ''}
+              {mappableBusinesses.length} verified map pin{mappableBusinesses.length === 1 ? '' : 's'}
+              {unmappedCount > 0
+                ? ` · ${unmappedCount} omitted until branch coordinates are verified`
+                : ''}
             </span>
             <span className="inline-flex items-center gap-1.5 text-[11px]">
               <span className="h-2.5 w-2.5 rounded-full bg-[#8b5cf6] border border-white inline-block" aria-hidden="true" />

@@ -7,18 +7,26 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import * as webpushModule from 'web-push';
 import { registerGovernanceRoutes } from './src/server/governanceHandlers.ts';
 import {
+  PUBLIC_DIRECTORY_DATA_SOURCE,
   isLiveQueueEligibleBusiness,
   isOpenStreetMapSourceLike,
+  isPublicDirectorySourceLike,
   normalizeServerImportBusinessRow,
+  serializePublicDirectoryBusinessServer,
   serializePublicOsmBusinessServer,
   serializeSanitizedPublicBusinessServer,
   type AllowedImportTargetStatus,
   type NormalizedServerBusinessRow,
+  type SanitizedPublicDirectoryBusiness,
   type SanitizedPublicOsmBusiness,
   type ServerImportCounterSeed,
   type ServerImportProductSeed,
   type ServerImportServiceSeed,
 } from './src/lib/osmSafety.ts';
+import {
+  BHOPAL_46_AUDIT_BY_SLUG,
+  BHOPAL_ENRICHED_BY_SLUG,
+} from './src/data/bhopalEnrichedDirectory.ts';
 
 const webpush =
   (webpushModule as unknown as { default?: typeof webpushModule }).default ?? webpushModule;
@@ -1197,6 +1205,167 @@ async function startServer() {
     }
   });
 
+  // Sanitized Public Bhopal Directory API (bhopal_public_directory_2026)
+  // Exposes strictly unverified, non-bookable directory records with evidence-backed metadata
+  // without broadening anonymous table RLS.
+  let cachedPublicDirectory: {
+    expiresAt: number;
+    items: Array<SanitizedPublicDirectoryBusiness & Record<string, unknown>>;
+  } | null = null;
+  let inflightPublicDirectoryFetch: Promise<
+    Array<SanitizedPublicDirectoryBusiness & Record<string, unknown>>
+  > | null = null;
+
+  function mergeAuditedDirectoryMetadata(
+    clean: SanitizedPublicDirectoryBusiness
+  ): SanitizedPublicDirectoryBusiness & Record<string, unknown> {
+    const slug = (clean.slug ?? '').trim().toLowerCase();
+    const audited = slug ? BHOPAL_ENRICHED_BY_SLUG[slug] : undefined;
+    const audit = slug ? BHOPAL_46_AUDIT_BY_SLUG[slug] : undefined;
+    if (!audited) {
+      return { ...clean };
+    }
+    const logoFromAudited =
+      audited.media_assets.find((m) => m.media_type === 'logo')?.url ?? null;
+    const coverFromAudited =
+      audited.media_assets.find((m) => m.media_type !== 'logo')?.url ?? null;
+    const mergedPhotos = Array.from(
+      new Set([
+        ...clean.photos,
+        ...audited.media_assets.map((m) => m.url),
+      ])
+    ).slice(0, 12);
+
+    return {
+      ...clean,
+      description: clean.description ?? audited.description,
+      neighbourhood: clean.neighbourhood ?? audited.neighbourhood,
+      pin_code: clean.pin_code ?? audited.pin_code,
+      lat: clean.lat ?? audited.lat,
+      lng: clean.lng ?? audited.lng,
+      location_accuracy: clean.location_accuracy ?? audited.location_accuracy,
+      map_url: clean.map_url ?? audited.map_url,
+      phone: clean.phone ?? audited.phone,
+      secondary_phone: clean.secondary_phone ?? audited.secondary_phone,
+      email: clean.email ?? audited.public_email,
+      whatsapp_number: clean.whatsapp_number ?? audited.whatsapp_number,
+      website: clean.website ?? audited.website,
+      logo_url: clean.logo_url ?? logoFromAudited,
+      cover_image_url: clean.cover_image_url ?? coverFromAudited,
+      photos: mergedPhotos,
+      opening_hours: clean.opening_hours ?? audited.opening_hours_summary,
+      opening_hours_verified:
+        clean.opening_hours_verified || audited.opening_hours_verified,
+      facilities: clean.facilities.length > 0 ? clean.facilities : [...audited.facilities],
+      specializations:
+        clean.specializations.length > 0 ? clean.specializations : [...audited.specializations],
+      accessibility_info: clean.accessibility_info ?? audited.accessibility_info,
+      source_url: clean.source_url ?? audited.source_url,
+      data_collected_at: clean.data_collected_at ?? audited.data_collected_at,
+      quality_status: clean.quality_status ?? audit?.qualityStatus ?? null,
+      data_confidence_score: clean.data_confidence_score ?? audit?.confidenceScore ?? null,
+      last_verified_at: clean.last_verified_at ?? audited.data_collected_at,
+      operating_hours: audited.operating_hours,
+      public_services: audited.public_services,
+      media_assets: audited.media_assets,
+      // Always clamp security invariants regardless of source
+      status: 'unverified',
+      verification_status: 'unverified',
+      is_verified: false,
+      booking_enabled: false,
+      is_demo: false,
+    };
+  }
+
+  async function loadSanitizedPublicDirectory(
+    serviceClient: SupabaseClient
+  ): Promise<Array<SanitizedPublicDirectoryBusiness & Record<string, unknown>>> {
+    const now = Date.now();
+    if (cachedPublicDirectory && cachedPublicDirectory.expiresAt > now) {
+      return cachedPublicDirectory.items;
+    }
+    if (inflightPublicDirectoryFetch) {
+      return inflightPublicDirectoryFetch;
+    }
+
+    inflightPublicDirectoryFetch = (async () => {
+      const { data, error } = await serviceClient
+        .from('businesses')
+        .select('*')
+        .eq('data_source', PUBLIC_DIRECTORY_DATA_SOURCE)
+        .eq('status', 'unverified')
+        .eq('booking_enabled', false)
+        .is('owner_id', null)
+        .order('name', { ascending: true })
+        .limit(500);
+
+      if (error) {
+        throw new Error(error.message);
+      }
+
+      const rows = (data ?? []) as Record<string, unknown>[];
+      const collected: Array<SanitizedPublicDirectoryBusiness & Record<string, unknown>> = [];
+      for (const row of rows) {
+        const clean = serializePublicDirectoryBusinessServer(row);
+        if (clean) {
+          collected.push(mergeAuditedDirectoryMetadata(clean));
+        }
+      }
+
+      cachedPublicDirectory = {
+        expiresAt: Date.now() + 60_000,
+        items: collected,
+      };
+      return collected;
+    })();
+
+    try {
+      return await inflightPublicDirectoryFetch;
+    } finally {
+      inflightPublicDirectoryFetch = null;
+    }
+  }
+
+  app.get('/api/public/directory-businesses', async (req: Request, res: Response) => {
+    const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown');
+    if (!checkRateLimit(publicOsmRateBuckets, clientIp, 120, 5 * 60 * 1000)) {
+      res.status(429).json({
+        ok: false,
+        code: 'RATE_LIMITED',
+        error: 'Too many directory requests. Please wait a moment and retry.',
+      });
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'public, max-age=60');
+    const serviceClient = createServiceRoleSupabaseClient();
+    if (!serviceClient) {
+      res.json({
+        ok: true,
+        totalCount: 0,
+        businesses: [],
+      });
+      return;
+    }
+
+    try {
+      const items = await loadSanitizedPublicDirectory(serviceClient);
+      res.json({
+        ok: true,
+        totalCount: items.length,
+        businesses: items,
+      });
+    } catch {
+      res.status(502).json({
+        ok: false,
+        code: 'PUBLIC_DIRECTORY_UNAVAILABLE',
+        totalCount: 0,
+        businesses: [],
+        error: 'Unable to load public directory listings right now.',
+      });
+    }
+  });
+
   app.get('/api/public/osm-businesses/:identifier', async (req: Request, res: Response) => {
     const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown');
     if (!checkRateLimit(publicOsmRateBuckets, clientIp, 120, 5 * 60 * 1000)) {
@@ -1342,6 +1511,75 @@ async function startServer() {
 
     const bizId = String(cleanBusiness.id);
     const isVerified = cleanBusiness.is_verified === true;
+    const isDirectoryListing = isPublicDirectorySourceLike(cleanBusiness);
+    const isOsmListing = isOpenStreetMapSourceLike(cleanBusiness);
+
+    // Enrich public directory business cleanly with DB child tables (falling back to audited snapshot if not yet migrated)
+    let finalBusiness: Record<string, unknown> = cleanBusiness;
+    if (isDirectoryListing) {
+      finalBusiness = mergeAuditedDirectoryMetadata(
+        cleanBusiness as unknown as SanitizedPublicDirectoryBusiness
+      );
+      const [hoursRes, pubSvcRes, mediaRes] = await Promise.all([
+        readClient.from('business_operating_hours').select('*').eq('business_id', bizId).limit(7),
+        readClient.from('business_public_services').select('*').eq('business_id', bizId).limit(30),
+        readClient.from('business_media_assets').select('*').eq('business_id', bizId).limit(12),
+      ]);
+
+      if (!hoursRes.error && Array.isArray(hoursRes.data) && hoursRes.data.length > 0) {
+        finalBusiness = {
+          ...finalBusiness,
+          operating_hours: (hoursRes.data as Record<string, unknown>[]).map((h) => ({
+            day: h.day_of_week,
+            is_closed: Boolean(h.is_closed),
+            is_24_hours: Boolean(h.is_24_hours),
+            open_time: h.open_time ?? null,
+            close_time: h.close_time ?? null,
+            break_start: h.break_start ?? null,
+            break_end: h.break_end ?? null,
+            notes: h.notes ?? null,
+            is_verified: Boolean(h.is_verified),
+            source_url: h.source_url ?? null,
+          })),
+        };
+      }
+      if (!pubSvcRes.error && Array.isArray(pubSvcRes.data) && pubSvcRes.data.length > 0) {
+        finalBusiness = {
+          ...finalBusiness,
+          public_services: (pubSvcRes.data as Record<string, unknown>[]).map((s) => ({
+            name: s.name,
+            category_label: s.category_label,
+            description: s.description ?? null,
+            source_url: s.source_url,
+          })),
+        };
+      }
+      if (!mediaRes.error && Array.isArray(mediaRes.data) && mediaRes.data.length > 0) {
+        finalBusiness = {
+          ...finalBusiness,
+          media_assets: (mediaRes.data as Record<string, unknown>[]).map((m) => ({
+            media_type: m.media_type,
+            url: m.url,
+            source_url: m.source_url,
+            usage_restrictions: m.usage_restrictions,
+            is_verified: Boolean(m.is_verified),
+          })),
+        };
+      }
+    }
+
+    // Never return fake operational services, counters, or products for unverified OSM or directory listings
+    if (isDirectoryListing || isOsmListing) {
+      res.json({
+        ok: true,
+        business: finalBusiness,
+        services: [],
+        counters: [],
+        reviews: [],
+        products: [],
+      });
+      return;
+    }
 
     // Fetch public child records (services, counters, visible reviews, and verified in-stock products)
     const [servicesRes, countersRes, reviewsRes, productsRes] = await Promise.all([
@@ -1409,7 +1647,7 @@ async function startServer() {
 
     res.json({
       ok: true,
-      business: cleanBusiness,
+      business: finalBusiness,
       services: servicesRes.error ? [] : (servicesRes.data ?? []),
       counters: safeCounters,
       reviews: finalReviews,

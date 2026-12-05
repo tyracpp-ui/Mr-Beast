@@ -1,10 +1,20 @@
 import type { Express, Request, Response } from 'express';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
+  BHOPAL_46_ENRICHED_BUSINESSES,
+  BHOPAL_46_QUALITY_SUMMARY,
+  BHOPAL_ENRICHED_BY_SLUG,
+} from '../data/bhopalEnrichedDirectory.ts';
+import {
   computePaidOrderRevenue,
   evaluateBusinessVerificationReadiness,
   isOsmListing,
 } from '../lib/businessIntelligence.ts';
+import {
+  auditBusinessQuality,
+  type FieldReviewStatus,
+} from '../lib/businessQualityEngine.ts';
+import { PUBLIC_DIRECTORY_DATA_SOURCE } from '../lib/osmSafety.ts';
 
 export type GovernanceRole = 'customer' | 'business_owner' | 'staff' | 'admin';
 
@@ -1007,6 +1017,281 @@ export function createGovernanceHandlers(deps: GovernanceHandlerDeps) {
     res.json({ ok: true, user: updated });
   };
 
+  /**
+   * GET /api/admin/data-governance/overview
+   * Admin-only governance console data for the 46 audited Bhopal public directory businesses.
+   * Gracefully operates before AND after manual execution of the enrichment SQL migration.
+   */
+  const getDataGovernanceOverview = async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const auth = await deps.verifyAuthenticatedRole(req, ['admin']);
+    if (!auth.ok) {
+      res.status(auth.status).json({ ok: false, code: auth.code, error: auth.error });
+      return;
+    }
+
+    const serviceClient = deps.getServiceClient();
+    const liveBusinessBySlug = new Map<
+      string,
+      {
+        id: string;
+        status: string | null;
+        verification_status: string | null;
+        booking_enabled: boolean;
+        owner_id: string | null;
+      }
+    >();
+    const persistedReviewsByKey = new Map<
+      string,
+      { review_status: FieldReviewStatus; reviewed_at: string | null; notes: string | null }
+    >();
+
+    let migrationApplied = false;
+    let liveDirectoryRowCount = 0;
+
+    if (serviceClient) {
+      const { data: liveRows } = await serviceClient
+        .from('businesses')
+        .select('id, slug, status, verification_status, booking_enabled, owner_id')
+        .eq('data_source', PUBLIC_DIRECTORY_DATA_SOURCE)
+        .limit(200);
+
+      if (Array.isArray(liveRows)) {
+        liveDirectoryRowCount = liveRows.length;
+        for (const row of liveRows as Array<Record<string, unknown>>) {
+          const slug = toStrOrNull(row.slug);
+          if (!slug) continue;
+          liveBusinessBySlug.set(slug, {
+            id: String(row.id),
+            status: toStrOrNull(row.status),
+            verification_status: toStrOrNull(row.verification_status),
+            booking_enabled: Boolean(row.booking_enabled),
+            owner_id: toStrOrNull(row.owner_id),
+          });
+        }
+      }
+
+      const liveIds = Array.from(liveBusinessBySlug.values()).map((b) => b.id);
+      if (liveIds.length > 0) {
+        const { data: evidenceRows, error: evErr } = await serviceClient
+          .from('business_field_evidence')
+          .select('business_id, field_name, review_status, reviewed_at, notes')
+          .in('business_id', liveIds)
+          .limit(2000);
+
+        if (!evErr && Array.isArray(evidenceRows)) {
+          migrationApplied = true;
+          const slugById = new Map<string, string>();
+          for (const [slug, meta] of liveBusinessBySlug.entries()) {
+            slugById.set(meta.id, slug);
+          }
+          for (const ev of evidenceRows as Array<Record<string, unknown>>) {
+            const bId = toStrOrNull(ev.business_id);
+            const fName = toStrOrNull(ev.field_name);
+            const slug = bId ? slugById.get(bId) : null;
+            if (!slug || !fName) continue;
+            const rawStatus = toStrOrNull(ev.review_status);
+            const reviewStatus: FieldReviewStatus =
+              rawStatus === 'accepted' || rawStatus === 'rejected' || rawStatus === 'needs_review'
+                ? rawStatus
+                : 'pending';
+            persistedReviewsByKey.set(`${slug}::${fName}`, {
+              review_status: reviewStatus,
+              reviewed_at: toStrOrNull(ev.reviewed_at),
+              notes: toStrOrNull(ev.notes),
+            });
+          }
+        }
+      }
+    }
+
+    const records = BHOPAL_46_ENRICHED_BUSINESSES.map((rec) => {
+      const audit = auditBusinessQuality(rec);
+      const liveMeta = liveBusinessBySlug.get(rec.slug) ?? null;
+
+      const evidence = rec.field_evidence.map((ev) => {
+        const persisted = persistedReviewsByKey.get(`${rec.slug}::${ev.field_name}`);
+        return {
+          ...ev,
+          review_status: persisted?.review_status ?? ev.review_status,
+          reviewed_at: persisted?.reviewed_at ?? null,
+          notes: persisted?.notes ?? ev.notes ?? null,
+        };
+      });
+
+      return {
+        slug: rec.slug,
+        liveBusinessId: liveMeta?.id ?? null,
+        name: rec.name,
+        category: rec.category,
+        subcategory: rec.subcategory,
+        locality: rec.locality,
+        pin_code: rec.pin_code,
+        phone: rec.phone,
+        secondary_phone: rec.secondary_phone,
+        public_email: rec.public_email,
+        whatsapp_number: rec.whatsapp_number,
+        website: rec.website,
+        source_url: rec.source_url,
+        hasVerifiedCoordinates: audit.hasVerifiedCoordinates,
+        hasVerifiedHours: audit.hasVerifiedHours,
+        mediaCount: rec.media_assets.length,
+        publicServicesCount: rec.public_services.length,
+        qualityStatus: audit.qualityStatus,
+        confidenceScore: audit.confidenceScore,
+        completenessScore: audit.completenessScore,
+        missingFields: audit.missingFields,
+        conflictFields: audit.conflictFields,
+        issues: audit.issues,
+        lastVerifiedAt: audit.lastVerifiedAt,
+        securityInvariantOk: liveMeta
+          ? liveMeta.booking_enabled === false &&
+            liveMeta.owner_id === null &&
+            liveMeta.status === 'unverified'
+          : true,
+        evidence,
+      };
+    });
+
+    res.json({
+      ok: true,
+      migrationApplied,
+      liveDirectoryRowCount,
+      summary: BHOPAL_46_QUALITY_SUMMARY,
+      records,
+    });
+  };
+
+  /**
+   * POST /api/admin/data-governance/review-field
+   * Admin-only controlled field-level evidence review (accept / reject / needs_review).
+   * Strictly NEVER modifies booking_enabled, status, verification_status, or owner_id.
+   */
+  const reviewFieldEvidence = async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const auth = await deps.verifyAuthenticatedRole(req, ['admin']);
+    if (!auth.ok) {
+      res.status(auth.status).json({ ok: false, code: auth.code, error: auth.error });
+      return;
+    }
+
+    const slug = toStrOrNull(req.body?.slug);
+    const fieldName = toStrOrNull(req.body?.fieldName);
+    const reviewStatus = toStrOrNull(req.body?.reviewStatus)?.toLowerCase();
+    const reviewNotes = toStrOrNull(req.body?.reviewNotes)?.slice(0, 500) ?? null;
+
+    if (
+      !slug ||
+      !fieldName ||
+      !reviewStatus ||
+      !['accepted', 'rejected', 'needs_review'].includes(reviewStatus)
+    ) {
+      res.status(400).json({
+        ok: false,
+        code: 'INVALID_EVIDENCE_REVIEW',
+        error: 'Valid slug, fieldName, and reviewStatus (accepted, rejected, needs_review) are required.',
+      });
+      return;
+    }
+
+    const auditedRecord = BHOPAL_ENRICHED_BY_SLUG[slug];
+    if (!auditedRecord) {
+      res.status(404).json({
+        ok: false,
+        code: 'DIRECTORY_RECORD_NOT_FOUND',
+        error: `No audited Bhopal directory record found for slug "${slug}".`,
+      });
+      return;
+    }
+
+    const matchingEvidence = auditedRecord.field_evidence.find((e) => e.field_name === fieldName);
+    if (!matchingEvidence) {
+      res.status(404).json({
+        ok: false,
+        code: 'EVIDENCE_FIELD_NOT_FOUND',
+        error: `Field "${fieldName}" is not present in audited evidence for "${slug}".`,
+      });
+      return;
+    }
+
+    const serviceClient = deps.getServiceClient();
+    if (!serviceClient) {
+      res.status(503).json({
+        ok: false,
+        code: 'MISSING_SERVICE_ROLE_KEY',
+        error: 'Server service-role key is not configured.',
+      });
+      return;
+    }
+
+    const reviewedAt = new Date().toISOString();
+    let persistedToEvidenceTable = false;
+    let targetBusinessId: string | null = null;
+    let persistenceNotice: string | null = null;
+
+    const { data: bizRow } = await serviceClient
+      .from('businesses')
+      .select('id, data_source, owner_id')
+      .eq('slug', slug)
+      .eq('data_source', PUBLIC_DIRECTORY_DATA_SOURCE)
+      .is('owner_id', null)
+      .maybeSingle();
+
+    if (bizRow && (bizRow as Record<string, unknown>).id) {
+      targetBusinessId = String((bizRow as Record<string, unknown>).id);
+      const updatePayload: Record<string, unknown> = {
+        review_status: reviewStatus,
+        reviewed_by: auth.userId,
+        reviewed_at: reviewedAt,
+      };
+      if (reviewNotes !== null) {
+        updatePayload.notes = reviewNotes;
+      }
+
+      const { error: evErr } = await serviceClient
+        .from('business_field_evidence')
+        .update(updatePayload)
+        .eq('business_id', targetBusinessId)
+        .eq('field_name', fieldName);
+
+      if (!evErr) {
+        persistedToEvidenceTable = true;
+      } else {
+        persistenceNotice =
+          'Review logged to admin_logs. Apply the enrichment schema & data SQL migrations in Supabase to persist field-level evidence status.';
+      }
+    } else {
+      persistenceNotice =
+        'Review logged to admin_logs. Matching unowned directory row not yet present in public.businesses.';
+    }
+
+    await insertAdminLog(serviceClient, {
+      actorId: auth.userId,
+      action: 'review_directory_field_evidence',
+      targetType: 'business_field_evidence',
+      targetId: targetBusinessId,
+      details: {
+        slug,
+        business_name: auditedRecord.name,
+        field_name: fieldName,
+        review_status: reviewStatus,
+        review_notes: reviewNotes,
+        persisted_to_evidence_table: persistedToEvidenceTable,
+        booking_enabled_modified: false,
+      },
+    });
+
+    res.json({
+      ok: true,
+      slug,
+      fieldName,
+      reviewStatus: reviewStatus as FieldReviewStatus,
+      reviewedAt,
+      persistedToEvidenceTable,
+      persistenceNotice,
+    });
+  };
+
   return {
     getBusinessDashboard,
     getBusinessCustomers,
@@ -1015,6 +1300,8 @@ export function createGovernanceHandlers(deps: GovernanceHandlerDeps) {
     assignBusinessOwnership,
     getAdminOverview,
     updateUserRole,
+    getDataGovernanceOverview,
+    reviewFieldEvidence,
   };
 }
 
@@ -1026,6 +1313,8 @@ export function registerGovernanceRoutes(app: Express, deps: GovernanceHandlerDe
   app.post('/api/business/:businessId/counters/:counterId/assign-staff', handlers.assignCounterStaff);
 
   app.get('/api/admin/overview', handlers.getAdminOverview);
+  app.get('/api/admin/data-governance/overview', handlers.getDataGovernanceOverview);
+  app.post('/api/admin/data-governance/review-field', handlers.reviewFieldEvidence);
   app.post('/api/admin/businesses/:businessId/review', handlers.reviewBusiness);
   app.post('/api/admin/businesses/:businessId/ownership', handlers.assignBusinessOwnership);
   app.post('/api/admin/users/:userId/role', handlers.updateUserRole);

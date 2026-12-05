@@ -18,7 +18,63 @@ import type {
   ServiceResult,
   UserRole,
 } from './types';
+import type {
+  DataQualityStatus,
+  DirectoryQualitySummary,
+  FieldEvidenceRecord,
+  FieldReviewStatus,
+  QualityIssue,
+} from '../lib/businessQualityEngine';
 import { isOsmListing } from '../lib/businessIntelligence';
+
+export interface AdminDataGovernanceEvidenceItem extends FieldEvidenceRecord {
+  reviewed_at: string | null;
+}
+
+export interface AdminDataGovernanceRecord {
+  slug: string;
+  liveBusinessId: string | null;
+  name: string;
+  category: string;
+  subcategory: string;
+  locality: string;
+  pin_code: string | null;
+  phone: string | null;
+  secondary_phone: string | null;
+  public_email: string | null;
+  whatsapp_number: string | null;
+  website: string | null;
+  source_url: string;
+  hasVerifiedCoordinates: boolean;
+  hasVerifiedHours: boolean;
+  mediaCount: number;
+  publicServicesCount: number;
+  qualityStatus: DataQualityStatus;
+  confidenceScore: number;
+  completenessScore: number;
+  missingFields: string[];
+  conflictFields: string[];
+  issues: QualityIssue[];
+  lastVerifiedAt: string;
+  securityInvariantOk: boolean;
+  evidence: AdminDataGovernanceEvidenceItem[];
+}
+
+export interface AdminDataGovernanceOverview {
+  migrationApplied: boolean;
+  liveDirectoryRowCount: number;
+  summary: DirectoryQualitySummary;
+  records: AdminDataGovernanceRecord[];
+}
+
+export interface FieldEvidenceReviewOutcome {
+  slug: string;
+  fieldName: string;
+  reviewStatus: FieldReviewStatus;
+  reviewedAt: string;
+  persistedToEvidenceTable: boolean;
+  persistenceNotice: string | null;
+}
 
 const NOT_CONNECTED_ERROR = 'Supabase not connected yet';
 
@@ -1067,6 +1123,104 @@ export const adminService = {
       };
     } catch {
       return { data: null, error: 'Unable to reach admin user-role endpoint.', connected: false };
+    }
+  },
+
+  async getDataGovernanceOverview(): Promise<ServiceResult<AdminDataGovernanceOverview>> {
+    const token = await getAdminAccessToken();
+    if (!token) {
+      return { data: null, error: 'Admin sign-in required.', connected: false };
+    }
+
+    try {
+      const response = await fetch('/api/admin/data-governance/overview', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const body = await parseJsonSafe<
+        AdminDataGovernanceOverview & { ok?: boolean; error?: string }
+      >(response);
+      if (!response.ok || !body?.ok || !body.summary) {
+        return {
+          data: null,
+          error:
+            body?.error ??
+            `Failed to load Bhopal data governance overview (HTTP ${response.status}).`,
+          connected: true,
+        };
+      }
+      return {
+        data: {
+          migrationApplied: Boolean(body.migrationApplied),
+          liveDirectoryRowCount: body.liveDirectoryRowCount ?? 0,
+          summary: body.summary,
+          records: body.records ?? [],
+        },
+        error: null,
+        connected: true,
+      };
+    } catch {
+      return {
+        data: null,
+        error: 'Unable to reach admin data governance endpoint.',
+        connected: false,
+      };
+    }
+  },
+
+  async reviewFieldEvidence(params: {
+    slug: string;
+    fieldName: string;
+    reviewStatus: 'accepted' | 'rejected' | 'needs_review';
+    reviewNotes?: string;
+  }): Promise<ServiceResult<FieldEvidenceReviewOutcome>> {
+    const token = await getAdminAccessToken();
+    if (!token) {
+      return { data: null, error: 'Admin sign-in required.', connected: false };
+    }
+
+    try {
+      const response = await fetch('/api/admin/data-governance/review-field', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          slug: params.slug,
+          fieldName: params.fieldName,
+          reviewStatus: params.reviewStatus,
+          reviewNotes: params.reviewNotes?.trim() || undefined,
+        }),
+      });
+      const body = await parseJsonSafe<
+        FieldEvidenceReviewOutcome & { ok?: boolean; error?: string }
+      >(response);
+      if (!response.ok || !body?.ok) {
+        return {
+          data: null,
+          error: body?.error ?? `Field review update failed (HTTP ${response.status}).`,
+          connected: true,
+        };
+      }
+      return {
+        data: {
+          slug: body.slug,
+          fieldName: body.fieldName,
+          reviewStatus: body.reviewStatus,
+          reviewedAt: body.reviewedAt,
+          persistedToEvidenceTable: Boolean(body.persistedToEvidenceTable),
+          persistenceNotice: body.persistenceNotice ?? null,
+        },
+        error: null,
+        connected: true,
+      };
+    } catch {
+      return {
+        data: null,
+        error: 'Unable to reach admin field evidence review endpoint.',
+        connected: false,
+      };
     }
   },
 };

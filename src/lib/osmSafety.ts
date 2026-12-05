@@ -1,6 +1,8 @@
 export const OSM_SOURCE_REGEX =
   /(?:^|[^a-z])osm(?:[^a-z]|$)|openstreetmap|open\s*street\s*map|overpass/i;
 
+export const PUBLIC_DIRECTORY_DATA_SOURCE = 'bhopal_public_directory_2026';
+
 const PUBLISHED_STATUS_SET = new Set(['verified', 'active', 'bookable']);
 const NON_PUBLISHED_STATUS_SET = new Set(['unverified', 'pending', 'rejected']);
 
@@ -137,6 +139,21 @@ export function isOpenStreetMapSourceLike(record: {
 
   if (!combined) return false;
   return OSM_SOURCE_REGEX.test(combined);
+}
+
+/**
+ * Identifies audited public Bhopal directory listings (`bhopal_public_directory_2026`).
+ * These remain strictly unverified and non-bookable until real owner verification,
+ * while safely displaying verified public business contact details and metadata.
+ */
+export function isPublicDirectorySourceLike(
+  record: { data_source?: unknown } | null | undefined
+): boolean {
+  if (!record || typeof record !== 'object') return false;
+  return (
+    typeof record.data_source === 'string' &&
+    record.data_source.trim().toLowerCase() === PUBLIC_DIRECTORY_DATA_SOURCE
+  );
 }
 
 export interface ResolvedBusinessSafetyFlags {
@@ -596,6 +613,119 @@ export function serializePublicOsmBusinessServer(
   };
 }
 
+export interface SanitizedPublicDirectoryBusiness {
+  id: string;
+  slug: string | null;
+  name: string;
+  category: string;
+  subcategory: string | null;
+  description: string | null;
+  address: string | null;
+  locality: string | null;
+  neighbourhood: string | null;
+  ward: string | null;
+  city: string;
+  pin_code: string | null;
+  lat: number | null;
+  lng: number | null;
+  location_accuracy: string | null;
+  map_url: string | null;
+  phone: string | null;
+  secondary_phone: string | null;
+  email: string | null;
+  whatsapp_number: string | null;
+  opening_hours: Record<string, string> | string | null;
+  opening_hours_verified: boolean;
+  website: string | null;
+  logo_url: string | null;
+  cover_image_url: string | null;
+  photos: string[];
+  facilities: string[];
+  specializations: string[];
+  accessibility_info: string | null;
+  source_url: string | null;
+  data_collected_at: string | null;
+  quality_status: string | null;
+  data_confidence_score: number | null;
+  last_verified_at: string | null;
+  data_source: string;
+  status: 'unverified';
+  verification_status: 'unverified';
+  is_verified: false;
+  booking_enabled: false;
+  is_demo: false;
+  created_at: string | null;
+}
+
+function toStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .map((item) => item.trim().slice(0, 120))
+    .slice(0, 20);
+}
+
+export function serializePublicDirectoryBusinessServer(
+  raw: Record<string, unknown>
+): SanitizedPublicDirectoryBusiness | null {
+  const id = toTrimmedStrOrNull(raw.id, 80);
+  const name = toTrimmedStrOrNull(raw.name, 200);
+  if (!id || !name || !isPublicDirectorySourceLike(raw)) {
+    return null;
+  }
+
+  const lat = toFiniteCoord(raw.lat ?? raw.latitude, -90, 90);
+  const lng = toFiniteCoord(raw.lng ?? raw.longitude, -180, 180);
+  const hasCoords = lat !== null && lng !== null && !(lat === 0 && lng === 0);
+
+  return {
+    id,
+    slug: toTrimmedStrOrNull(raw.slug, 140),
+    name,
+    category: toTrimmedStrOrNull(raw.category, 80) ?? 'other',
+    subcategory: toTrimmedStrOrNull(raw.subcategory ?? raw.sub_category, 120),
+    description: toTrimmedStrOrNull(raw.description, 1500),
+    address: toTrimmedStrOrNull(raw.address ?? raw.street_address, 400),
+    locality: toTrimmedStrOrNull(raw.locality ?? raw.area, 140),
+    neighbourhood: toTrimmedStrOrNull(raw.neighbourhood, 140),
+    ward: toTrimmedStrOrNull(raw.ward, 60),
+    city: toTrimmedStrOrNull(raw.city, 100) ?? 'Bhopal',
+    pin_code: toTrimmedStrOrNull(raw.pin_code, 12),
+    lat: hasCoords ? lat : null,
+    lng: hasCoords ? lng : null,
+    location_accuracy: toTrimmedStrOrNull(raw.location_accuracy, 40),
+    map_url: sanitizeHttpUrlValue(raw.map_url),
+    phone: toTrimmedStrOrNull(raw.public_phone ?? raw.phone ?? raw.contact_phone, 40),
+    secondary_phone: toTrimmedStrOrNull(raw.secondary_phone, 40),
+    email: toTrimmedStrOrNull(raw.public_email ?? raw.email ?? raw.contact_email, 160),
+    whatsapp_number: toTrimmedStrOrNull(raw.whatsapp_number, 40),
+    opening_hours: sanitizeOpeningHoursValue(raw.opening_hours),
+    opening_hours_verified: Boolean(raw.opening_hours_verified),
+    website: sanitizeHttpUrlValue(raw.website ?? raw.website_url),
+    logo_url: sanitizeHttpUrlValue(raw.logo_url),
+    cover_image_url: sanitizeHttpUrlValue(raw.cover_image_url),
+    photos: extractSafePhotoUrls(raw),
+    facilities: toStringArray(raw.facilities),
+    specializations: toStringArray(raw.specializations),
+    accessibility_info: toTrimmedStrOrNull(raw.accessibility_info, 300),
+    source_url: sanitizeHttpUrlValue(raw.source_url),
+    data_collected_at: toTrimmedStrOrNull(raw.data_collected_at, 32),
+    quality_status: toTrimmedStrOrNull(raw.quality_status, 40),
+    data_confidence_score:
+      typeof raw.data_confidence_score === 'number' && Number.isFinite(raw.data_confidence_score)
+        ? Math.max(0, Math.min(100, Math.round(raw.data_confidence_score)))
+        : null,
+    last_verified_at: toTrimmedStrOrNull(raw.last_verified_at, 32),
+    data_source: PUBLIC_DIRECTORY_DATA_SOURCE,
+    status: 'unverified',
+    verification_status: 'unverified',
+    is_verified: false,
+    booking_enabled: false,
+    is_demo: false,
+    created_at: toTrimmedStrOrNull(raw.created_at, 64),
+  };
+}
+
 export function serializeSanitizedPublicBusinessServer(
   raw: Record<string, unknown>
 ): Record<string, unknown> | null {
@@ -607,6 +737,11 @@ export function serializeSanitizedPublicBusinessServer(
   // status='bookable' or booking_enabled=true are never exposed as bookable/verified.
   if (isOpenStreetMapSourceLike(raw)) {
     return serializePublicOsmBusinessServer(raw) as unknown as Record<string, unknown> | null;
+  }
+
+  // Enforce strict unverified & non-bookable directory serialization for audited Bhopal directory rows
+  if (isPublicDirectorySourceLike(raw)) {
+    return serializePublicDirectoryBusinessServer(raw) as unknown as Record<string, unknown> | null;
   }
 
   const status = toTrimmedStrOrNull(raw.status, 40)?.toLowerCase() ?? null;

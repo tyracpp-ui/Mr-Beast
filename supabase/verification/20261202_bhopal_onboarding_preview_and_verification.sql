@@ -4,72 +4,75 @@
 -- =============================================================================
 -- READ-ONLY SQL ONLY (zero INSERT / UPDATE / DELETE / ALTER).
 --
--- Usage in Supabase SQL Editor:
---   - QUERY 1 (Run BEFORE 20261202_bhopal_real_businesses_onboarding.sql):
---     Previews all 50 Bhopal candidates against existing live `public.businesses`
---     rows (1,244 OSM rows, verified businesses, and demo sandbox listings) and
---     flags exact/normalized duplicates that the migration will skip.
---   - QUERY 2 (Run AFTER 20261202_bhopal_real_businesses_onboarding.sql):
---     Verifies category distribution, strict unverified/non-bookable security
---     defaults, zero owner_id assignments, zero fake services/counters/tokens,
---     and zero duplicate entries.
+-- Usage in Supabase SQL Editor (copy & run ONE query at a time):
+--   - STEP 1 — QUERY 1 (Run BEFORE 20261202_bhopal_real_businesses_onboarding.sql):
+--     Independently runnable against the existing `public.businesses` schema
+--     (references ONLY guaranteed base columns: id, name, slug, locality,
+--     address, status, data_source, created_at). Compares all 48 audited Bhopal
+--     candidates against live rows (including existing OSM listings, verified
+--     businesses, and demo sandbox records) and preserves branch-specific
+--     `source_url` and verified `lat`/`lng` from the candidate staging CTE.
+--   - STEP 2 — Run `supabase/migrations/20261202_bhopal_real_businesses_onboarding.sql`.
+--   - STEP 3 — QUERY 2 (Run AFTER the onboarding migration):
+--     Safely reads optional/newly added columns (`source_url`, `website`,
+--     `public_phone`/`phone`, `verification_status`, `is_demo`) via
+--     `to_jsonb(imported)` so it never fails with "column does not exist" even
+--     if parsed before the migration runs.
 -- =============================================================================
 
--- -----------------------------------------------------------------------------
--- QUERY 1: PRE-IMPORT LIVE DUPLICATE PREVIEW (50 Bhopal Candidates vs Live DB)
--- -----------------------------------------------------------------------------
-WITH candidates (name, slug, category, subcategory, address, locality, public_phone, website, source_url) AS (
+-- =============================================================================
+-- QUERY 1 (RUN FIRST — BEFORE MIGRATION): PRE-IMPORT LIVE DUPLICATE PREVIEW
+-- =============================================================================
+WITH candidates (name, slug, category, subcategory, address, locality, lat, lng, public_phone, website, source_url) AS (
   VALUES
-    ('Bansal Hospital', 'bansal-hospital-shahpura-bhopal', 'healthcare', 'Multi-Specialty Hospital', 'C-Sector, Shahpura (Near Shahpura Lake), Bhopal, Madhya Pradesh 462016', 'Shahpura', '+91-755-4086000', 'https://bansalhospital.com', 'https://bansalhospital.com'),
-    ('Asha Niketan Hospital', 'asha-niketan-hospital-arera-colony-bhopal', 'healthcare', 'General Hospital', 'E-6, Arera Colony, Bhopal, Madhya Pradesh 462016', 'Arera Colony', '0755-2995586', 'https://ashaniketanhospital.in', 'https://ashaniketanhospital.in'),
-    ('Narmada Health Group (Narmada Trauma Centre)', 'narmada-trauma-centre-arera-colony-bhopal', 'healthcare', 'Multi-Specialty Hospital', 'E-3/23, Arera Colony, Bhopal, Madhya Pradesh 462016', 'Arera Colony', '+91-755-4040000', 'https://www.narmadahealthgroup.com', 'https://www.narmadahealthgroup.com'),
-    ('Bhopal Multispeciality Hospital', 'bhopal-multispeciality-hospital-lalghati-bhopal', 'healthcare', 'Multi-Specialty Hospital', 'Airport Road, Lalghati, Bhopal, Madhya Pradesh 462030', 'Lalghati', '+91-74708-98928', 'https://bhopalmultispecialityhospital.com', 'https://bhopalmultispecialityhospital.com'),
-    ('Suditi Hospital', 'suditi-hospital-lalghati-bhopal', 'healthcare', 'Multi-Specialty Hospital', '6-C, Vijay Nagar, Airport Road, Near Railway Crossing, Lalghati, Bhopal, Madhya Pradesh 462030', 'Lalghati', '0755-4009548', 'https://suditihospital.com', 'https://suditihospital.com'),
-    ('Chahak General Hospital', 'chahak-general-hospital-kohefiza-bhopal', 'healthcare', 'General Hospital', 'A-197, C Sector, Kohefiza, Opposite Kohefiza Police Chowki, Bhopal, Madhya Pradesh 462001', 'Kohefiza', '+91-70897-57874', 'https://chahakhospital.org', 'https://chahakhospital.org'),
-    ('Rudraksha Multispeciality Hospital', 'rudraksha-multispeciality-hospital-kolar-road-bhopal', 'healthcare', 'Multi-Specialty Hospital', 'Plot No. 344-345, 80 Ft Road, Mandakini Housing Society, Kolar Road, Bhopal, Madhya Pradesh 462042', 'Kolar Road', '0755-4848724', 'https://rudrakshahospitals.com', 'https://rudrakshahospitals.com'),
-    ('Smile Avenue Dental Clinic', 'smile-avenue-dental-clinic-mp-nagar-bhopal', 'healthcare', 'Dental Clinic', 'Plot No. 16, Zone-I, Near Chetak Bridge, Maharana Pratap Nagar, Bhopal, Madhya Pradesh 462011', 'MP Nagar', NULL, 'https://smileavenues.com', 'https://smileavenues.com'),
-    ('Smile Gallery Dental Wellness Centre', 'smile-gallery-dental-wellness-centre-arera-colony-bhopal', 'healthcare', 'Dental Clinic', 'E-4/205, Main Road 3, Near Flower Market, E-4, Arera Colony, Bhopal, Madhya Pradesh', 'Arera Colony', '+91-92007-00750', 'https://smile-gallery.com', 'https://smile-gallery.com'),
-    ('Dr. Jain''s Advance Dental Care', 'dr-jains-advance-dental-care-shahpura-bhopal', 'healthcare', 'Dental Clinic', 'C-214, Near Bansal Hospital, Shahpura, Bhopal, Madhya Pradesh', 'Shahpura', '+91-94074-43022', 'https://drjainsdental.com', 'https://drjainsdental.com'),
-    ('Prasad Dental Clinic', 'prasad-dental-clinic-new-market-bhopal', 'healthcare', 'Dental Clinic', '1, New Market, TT Nagar, Bhopal, Madhya Pradesh', 'New Market', '+91-94250-07478', 'https://prasaddentalclinic.com', 'https://prasaddentalclinic.com'),
-    ('Dr. Lal PathLabs — Patient Service Centre (Arera Colony)', 'dr-lal-pathlabs-arera-colony-bhopal', 'healthcare', 'Diagnostic Centre & Pathology Lab', 'No. E7/MX/159, Arera Colony, Bhopal, Madhya Pradesh 462016', 'Arera Colony', '+91-8037117842', 'https://labs.lalpathlabs.com/dr-lal-pathlabs-patient-service-centre-diagnostic-centre-arera-colony-bhopal-530738/', 'https://labs.lalpathlabs.com/dr-lal-pathlabs-patient-service-centre-diagnostic-centre-arera-colony-bhopal-530738/'),
-    ('Redcliffe Labs (Kolar Road)', 'redcliffe-labs-kolar-road-bhopal', 'healthcare', 'Diagnostic Centre & Pathology Lab', 'Shop No. 22-23, Lower Ground Floor, CI Square Mall, Kolar Road, Bhopal, Madhya Pradesh 462042', 'Kolar Road', '+91-89889-80606', 'https://redcliffelabs.com', 'https://redcliffelabs.com'),
-    ('Crystal Pathology Lab', 'crystal-pathology-lab-tt-nagar-bhopal', 'healthcare', 'Diagnostic Centre & Pathology Lab', '39, Near Apex Bank, T.T. Nagar, Bhopal, Madhya Pradesh 462003', 'TT Nagar', NULL, NULL, 'https://medifee.com'),
-    ('Lakme Salon (10 Number Market)', 'lakme-salon-10-number-market-arera-colony-bhopal', 'personal_care', 'Beauty Salon', 'No. E/3/53, 1st Floor, 10 No. Market, Arera Colony, Bhopal, Madhya Pradesh 462016', 'Arera Colony', '+91-84012-19944', 'https://salons.lakmesalon.in/', 'https://salons.lakmesalon.in/'),
-    ('Naturals Salon (Arera Colony)', 'naturals-salon-arera-colony-bhopal', 'personal_care', 'Beauty Salon', 'No. E/2/71, 1st Floor, Above IndusInd Bank, Arera Colony, Bhopal, Madhya Pradesh', 'Arera Colony', NULL, 'https://www.naturalsincare.com', 'https://www.naturalsincare.com'),
-    ('Toni & Guy (Arera Colony)', 'toni-and-guy-arera-colony-bhopal', 'personal_care', 'Hair & Beauty Salon', 'First Floor, Manjeet Collection Building, E-4/30, 10 No. Stop, Arera Colony, Bhopal, Madhya Pradesh 462016', 'Arera Colony', '+91-755-4233355', 'https://toniandguy.com/', 'https://toniandguy.com/'),
-    ('Jawed Habib Hair & Beauty (Kolar Road)', 'jawed-habib-kolar-road-bhopal', 'personal_care', 'Hair & Beauty Salon', 'Shop No. 10, Earning Point, Mandakini Chouraha, Kolar Road, Bhopal, Madhya Pradesh 462042', 'Kolar Road', '+91-755-3178075', 'https://jawedhabib.com/', 'https://jawedhabib.com/'),
-    ('Jawed Habib Hair & Beauty (MP Nagar)', 'jawed-habib-mp-nagar-bhopal', 'personal_care', 'Hair & Beauty Salon', 'Plot No. 190, First Floor, Hansa Complex, Zone 1, Maharana Pratap Nagar, Bhopal, Madhya Pradesh 462011', 'MP Nagar', '+91-97137-44888', 'https://jawedhabib.com/', 'https://jawedhabib.com/'),
-    ('Nikky Bawa Medi Salon (Lalghati)', 'nikky-bawa-medi-salon-lalghati-bhopal', 'personal_care', 'Beauty Salon & Medi Spa', '2nd Floor, Alark Square, Airport Road, Lalghati, Bhopal, Madhya Pradesh', 'Lalghati', '+91-98935-44778', 'https://nikkybawamedisalon.in', 'https://nikkybawamedisalon.in'),
-    ('Flesh Fitness Club (MP Nagar)', 'flesh-fitness-club-mp-nagar-bhopal', 'personal_care', 'Gym & Fitness Centre', '62-B, Kasturba Nagar, Chetak Bridge, Sector B, MP Nagar, Bhopal, Madhya Pradesh 462011', 'MP Nagar', '+91-76976-54911', 'https://ffcbhopal.fit/', 'https://ffcbhopal.fit/'),
-    ('Anytime Fitness (Bittan Market)', 'anytime-fitness-bittan-market-bhopal', 'personal_care', 'Gym & Fitness Centre', 'Plot Number M-10, Seventh Floor, Commercial Complex, Shyam Nagar, Bittan Market, Bhopal, Madhya Pradesh 462022', 'Bittan Market', '+91-79740-50069', 'https://www.anytimefitness.co.in', 'https://www.anytimefitness.co.in'),
-    ('Gold''s Gym (Shivaji Nagar)', 'golds-gym-shivaji-nagar-bhopal', 'personal_care', 'Gym & Fitness Centre', '2nd and Top Floor, Mahadev Commercial Complex, Link Road 1 (Opposite Board Office), Shivaji Nagar, Bhopal, Madhya Pradesh 462016', 'Shivaji Nagar', '+91-91091-12355', 'https://goldsgym.in/', 'https://goldsgym.in/'),
-    ('Gold''s Gym (Rohit Nagar)', 'golds-gym-rohit-nagar-bhopal', 'personal_care', 'Gym & Fitness Centre', 'Level-5, Virasha STC, Above Barbeque Nation, Bawadiya Kalan Main Road, Opposite Mahindra Petrol Pump, Rohit Nagar, Bhopal, Madhya Pradesh 462026', 'Rohit Nagar', '0755-4909164', 'https://goldsgym.in/', 'https://goldsgym.in/'),
-    ('The Arera Club (Gymnasium)', 'the-arera-club-gymnasium-arera-colony-bhopal', 'personal_care', 'Fitness Club & Gymnasium', 'Arera Club, Arera Colony, Bhopal, Madhya Pradesh 462016', 'Arera Colony', '0755-2557294', 'https://www.areraclub.org/', 'https://www.areraclub.org/'),
-    ('The Max Fitness (Kohefiza)', 'the-max-fitness-kohefiza-bhopal', 'personal_care', 'Gym & Fitness Centre', 'Kohefiza, Bhopal, Madhya Pradesh', 'Kohefiza', '+91-79879-22293', NULL, 'https://cgwebs.com'),
-    ('Lenskart — MP Nagar Zone 2', 'lenskart-mp-nagar-zone-2-bhopal', 'personal_care', 'Optical Store & Eye Care', 'Plot No. 75, Zone 2, Raymond Showroom Lane, In Front of Domino''s Pizza, Maharana Pratap Nagar, Bhopal, Madhya Pradesh 462011', 'MP Nagar', '+91-74288-90206', 'https://www.lenskart.com', 'https://www.lenskart.com'),
-    ('Lenskart — DB Mall (MP Nagar)', 'lenskart-db-mall-mp-nagar-bhopal', 'personal_care', 'Optical Store & Eye Care', 'Shop No. S1 C, Second Floor, DB Mall, Arera Hills, Maharana Pratap Nagar, Besides Crossword and Hamleys, Bhopal, Madhya Pradesh 462011', 'MP Nagar', '+91-74288-91307', 'https://www.lenskart.com', 'https://www.lenskart.com'),
-    ('Lenskart — Bittan Market', 'lenskart-bittan-market-arera-colony-bhopal', 'personal_care', 'Optical Store & Eye Care', 'Shop No. E5/3, Bittan Market, Arera Colony, Habib Gunj Chowk, In Front of Habib Gunj Police Station, Bhopal, Madhya Pradesh 462016', 'Bittan Market', '+91-80423-00935', 'https://www.lenskart.com', 'https://www.lenskart.com'),
-    ('Lenskart — Kohefiza', 'lenskart-kohefiza-bhopal', 'personal_care', 'Optical Store & Eye Care', 'Shop No. 3 & 4, Sai Mehandi Apartment, Kohefiza Main Road, Adjacent to Reliance Smart, Bhopal, Madhya Pradesh 462001', 'Kohefiza', '+91-89294-40490', 'https://www.lenskart.com', 'https://www.lenskart.com'),
-    ('Titan Eye+ — New Market', 'titan-eye-plus-new-market-bhopal', 'personal_care', 'Optical Store & Eye Care', 'Shop No. 6, Malviya Nagar, Near World of Titan, Rajbhawan Road, New Market, Bhopal, Madhya Pradesh 462003', 'New Market', '+91-755-4262356', 'https://www.titaneyeplus.com', 'https://www.titaneyeplus.com'),
-    ('The Optical Planet — Bittan Market', 'the-optical-planet-bittan-market-bhopal', 'personal_care', 'Optical Store & Eye Care', 'E/5, 16 Raksha Towers, Opposite Habibganj Police Station & HP Petrol Pump, Next to Bata Showroom, Bittan Market, Arera Colony, Bhopal, Madhya Pradesh 462016', 'Bittan Market', '+91-88786-22343', 'https://theopticalplanet.com', 'https://theopticalplanet.com'),
-    ('My Computers', 'my-computers-mp-nagar-zone-1-bhopal', 'home_services', 'Computer & Laptop Repair', '13A, Ground Floor, Corner Shoppe, In front of Ceat Tyre, Near Jyoti Cinema Square, Zone-I, MP Nagar, Bhopal, Madhya Pradesh 462011', 'MP Nagar', NULL, 'http://mycomputers.in/', 'http://mycomputers.in/'),
-    ('Webinmaker Softtech Pvt. Ltd.', 'webinmaker-softtech-mp-nagar-zone-1-bhopal', 'home_services', 'Computer & Laptop Repair', '6/4, MP Nagar Zone-1, Bhopal, Madhya Pradesh 462011', 'MP Nagar', '+91-99811-10377', 'https://webinmaker.com', 'https://webinmaker.com'),
-    ('Repair Junction', 'repair-junction-new-market-bhopal', 'home_services', 'Computer & Laptop Repair', 'Plot No. 10, In front of TT Nagar Thana, New Market, Bhopal, Madhya Pradesh 462003', 'New Market', '+91-92000-50500', 'https://repairjunction.in', 'https://repairjunction.in'),
-    ('S A Venture — Samsung Authorized Service Center', 'sa-venture-samsung-authorized-service-arera-colony-bhopal', 'home_services', 'Mobile & Device Repair', 'Shop No. E-4/178, E-4, Arera Colony, Bhopal, Madhya Pradesh 462016', 'Arera Colony', '+91-90090-08146', 'https://www.samsung.com/in/support/service-centre/', 'https://www.samsung.com/in/support/service-centre/'),
-    ('Samsung Experience Store (Bittan Market)', 'samsung-experience-store-bittan-market-bhopal', 'home_services', 'Mobile & Electronics Service', 'Shop No. 15, Tawa Complex, Bittan Market, Opposite Axis Bank, Bhopal, Madhya Pradesh 462016', 'Bittan Market', '+91-82911-48816', 'https://www.samsung.com/in/support/service-centre/', 'https://www.samsung.com/in/support/service-centre/'),
-    ('iVenus — Apple Authorised Service Provider', 'ivenus-apple-authorised-service-vidya-nagar-bhopal', 'home_services', 'Mobile & Laptop Authorized Service', 'First Floor, 121 & 129, Narmadapuram Rd, Sector - B, Vidya Nagar, Bhopal, Madhya Pradesh 462026', 'Vidya Nagar', '+91-92255-83898', 'https://www.ivenus.in', 'https://www.ivenus.in'),
-    ('Jeewan Motors — Maruti Suzuki Service (MP Nagar)', 'jeewan-motors-maruti-suzuki-mp-nagar-bhopal', 'automotive', 'Car Service Centre', '157, M.P. Nagar Zone-II, Near Punjab Sindh Bank, Bhopal, Madhya Pradesh 462023', 'MP Nagar', '+91-98264-29514', 'https://www.marutisuzuki.com', 'https://www.marutisuzuki.com'),
-    ('Daga Motors — Maruti Suzuki Service (Kolar Road)', 'daga-motors-maruti-suzuki-kolar-road-bhopal', 'automotive', 'Car Service Centre', '4/1, Daga Heights, Near Budhna Mandir, Main Road Kolar Road, Chunabhatti, Bhopal, Madhya Pradesh', 'Kolar Road', '+91-91099-00303', 'https://www.marutisuzuki.com', 'https://www.marutisuzuki.com'),
-    ('C I Hyundai Service (Lalghati)', 'ci-hyundai-service-lalghati-bhopal', 'automotive', 'Car Service Centre', 'B-1, Lalghati Road, Opposite Collectorate Office, Koh-e-Fiza BDA Colony, Bhopal, Madhya Pradesh 462016', 'Lalghati', '+91-94253-01409', 'https://www.hyundai.com', 'https://www.hyundai.com'),
-    ('Surjeet Hyundai Service (Kolar Road)', 'surjeet-hyundai-service-kolar-road-bhopal', 'automotive', 'Car Service Centre', '30-31, Kolar Road, Chunabhatti Square, Amaltas Colony, Bhopal, Madhya Pradesh 462001', 'Kolar Road', '+91-92008-81313', 'https://www.hyundai.com', 'https://www.hyundai.com'),
-    ('Varenyam Motor Car — Tata Motors Service (Lalghati)', 'varenyam-motor-car-tata-service-lalghati-bhopal', 'automotive', 'Car Service Centre', 'Ward No. 4, Indore Road, Halalpura, Huzur, Lalghati, Bhopal, Madhya Pradesh 462030', 'Lalghati', '+91-91672-52886', 'https://cars.tatamotors.com', 'https://cars.tatamotors.com'),
-    ('BGS Honda — Two-Wheeler Service (Kolar Road)', 'bgs-honda-kolar-road-bhopal', 'automotive', 'Two-Wheeler Service Centre', 'Plot No. 44, Banjari Housing Society, Main Kolar Road, Opposite Rose Marry School, Banjari Square, Bhopal, Madhya Pradesh 462042', 'Kolar Road', '0755-4038111', 'https://www.bgshonda.com', 'https://www.bgshonda.com'),
-    ('The Raymond Shop & Made to Measure (Arera Colony)', 'the-raymond-shop-arera-colony-bhopal', 'home_services', 'Bespoke Tailor & Menswear', 'No. 105, Ground Floor, Vandematram Square, Near ICICI Bank, E-4, Arera Colony, Bhopal, Madhya Pradesh 462016', 'Arera Colony', '080-44939248', 'https://www.myraymond.com', 'https://www.myraymond.com'),
-    ('The Raymond Shop (Kolar Road)', 'the-raymond-shop-kolar-road-bhopal', 'home_services', 'Bespoke Tailor & Menswear', 'Drishti Plaza, Ground Floor, Mandakini, Kolar Road, Sarvdharm Colony, Opposite Vishal Mega Mart, Bhopal, Madhya Pradesh 462042', 'Kolar Road', NULL, 'https://www.myraymond.com', 'https://www.myraymond.com'),
-    ('UClean Laundry & Dry Cleaning (MP Nagar)', 'uclean-laundry-mp-nagar-bhopal', 'home_services', 'Dry Cleaning & Laundry Service', 'Shop No. 1, Plot Number 162, Modi Heights, Zone-2, Maharana Pratap Nagar, Bhopal, Madhya Pradesh 462023', 'MP Nagar', '+91-92385-76717', 'https://ucleanlaundry.com', 'https://ucleanlaundry.com'),
-    ('UClean Laundry & Dry Cleaning (Kolar Road)', 'uclean-laundry-kolar-road-bhopal', 'home_services', 'Dry Cleaning & Laundry Service', 'Shop No. 4, Lower Ground, Windsor Madhya Building, Near Mandakini Chauraha, Below Indian Overseas Bank, Kolar Road, Bhopal, Madhya Pradesh 462042', 'Kolar Road', '+91-77010-18877', 'https://ucleanlaundry.com', 'https://ucleanlaundry.com'),
-    ('Cleanzit Dry Cleaning & Laundry (Gulmohar)', 'cleanzit-dry-cleaning-gulmohar-bhopal', 'home_services', 'Dry Cleaning & Laundry Service', '108, Doorsanchar Nagar, Near Hotel Radisson, Gulmohar, Bhopal, Madhya Pradesh 462039', 'Gulmohar', '+91-77778-18187', 'https://www.cleanzit.co.in', 'https://www.cleanzit.co.in'),
-    ('IFB Point (MP Nagar)', 'ifb-point-mp-nagar-bhopal', 'home_services', 'Home Appliance Sales & Service', '132-B, Ground Floor, Zone-1, MP Nagar, Bhopal, Madhya Pradesh', 'MP Nagar', NULL, 'https://www.ifbappliances.com', 'https://www.ifbappliances.com')
+    ('Bansal Hospital', 'bansal-hospital-shahpura-bhopal', 'healthcare', 'Multi-Specialty Hospital', 'C-Sector, Shahpura (Near Shahpura Lake), Bhopal, Madhya Pradesh 462016', 'Shahpura', 23.1996039, 77.419916, '+91-755-4086000', 'https://bansalhospital.com', 'https://bansalhospital.com/contact'),
+    ('Asha Niketan Hospital', 'asha-niketan-hospital-arera-colony-bhopal', 'healthcare', 'General Hospital', 'E-6, Arera Colony, Bhopal, Madhya Pradesh 462016', 'Arera Colony', 23.2102929, 77.4396715, '0755-2995586', 'https://ashaniketanhospital.in/', 'https://ashaniketanhospital.in/'),
+    ('Narmada Health Group (Narmada Trauma Centre)', 'narmada-trauma-centre-arera-colony-bhopal', 'healthcare', 'Multi-Specialty Hospital', 'E-3/23, Arera Colony, Bhopal, Madhya Pradesh 462016', 'Arera Colony', 23.2176951, 77.439246, '0755-4040000', 'https://www.narmadahealthgroup.com/', 'https://www.narmadahealthgroup.com/'),
+    ('Bhopal Multispeciality Hospital', 'bhopal-multispeciality-hospital-lalghati-bhopal', 'healthcare', 'Multi-Specialty Hospital', 'Airport Road, Lalghati, Bhopal, Madhya Pradesh 462030', 'Lalghati', 23.2791349, 77.3643114, '+91-74708-98928', 'https://bhopalmultispecialityhospital.com/', 'https://bhopalmultispecialityhospital.com/'),
+    ('Suditi Hospital', 'suditi-hospital-lalghati-bhopal', 'healthcare', 'Multi-Specialty Hospital', '6-C, Vijay Nagar, Airport Road, Near Railway Crossing, Lalghati, Bhopal, Madhya Pradesh 462030', 'Lalghati', 23.2766683, 77.3657897, '0755-4009548', 'https://suditihospital.com/', 'https://suditihospital.com/contact.php'),
+    ('Chahak General Hospital', 'chahak-general-hospital-kohefiza-bhopal', 'healthcare', 'General Hospital', 'A-197, C Sector, Kohefiza, Opposite Kohefiza Police Chowki, Bhopal, Madhya Pradesh 462001', 'Kohefiza', NULL, NULL, '+91-70897-57874', 'https://chahakhospital.org/', 'https://chahakhospital.org/contactus'),
+    ('Rudraksha Multispeciality Hospital', 'rudraksha-multispeciality-hospital-kolar-road-bhopal', 'healthcare', 'Multi-Specialty Hospital', 'Plot No. 344-345, 80 Ft Road, Mandakini Housing Society, Kolar Road, Bhopal, Madhya Pradesh 462042', 'Kolar Road', 23.1847383, 77.4174755, '0755-4848724', 'https://rudrakshahospitals.com/', 'https://rudrakshahospitals.com/contact/'),
+    ('Smile Avenue Dental Clinic', 'smile-avenue-dental-clinic-mp-nagar-bhopal', 'healthcare', 'Dental Clinic', 'Plot No. 16, Chetak Bridge, Zone-I, Maharana Pratap Nagar, Bhopal, Madhya Pradesh 462011', 'MP Nagar', 23.2339485, 77.4346367, '+91-99811-98016', 'https://smileavenues.com/', 'https://smileavenues.com/'),
+    ('Smile Gallery Dental Wellness Centre', 'smile-gallery-dental-wellness-centre-arera-colony-bhopal', 'healthcare', 'Dental Clinic', 'E-4/205, Main Road 3, Near Flower Market, E-4, Arera Colony, Bhopal, Madhya Pradesh 462016', 'Arera Colony', 23.2141142, 77.4343889, '+91-92007-00750', 'https://smile-gallery.com/', 'https://smile-gallery.com/'),
+    ('Dr. Jain''s Advance Dental Care', 'dr-jains-advance-dental-care-shahpura-bhopal', 'healthcare', 'Dental Clinic', 'C-214, Near Bansal Hospital, Shahpura, Bhopal, Madhya Pradesh', 'Shahpura', 23.1988202, 77.417997, '+91-94074-43022', 'https://drjainsdental.com/', 'https://drjainsdental.com/contact-us/'),
+    ('Prasad Dental Clinic', 'prasad-dental-clinic-new-market-bhopal', 'healthcare', 'Dental Clinic', '1, New Market, T.T. Nagar, Bhopal, Madhya Pradesh 462003', 'New Market', 23.2341682, 77.4013682, '0755-2554239', 'https://www.prasaddentalclinic.com/', 'https://www.prasaddentalclinic.com/'),
+    ('Dr. Lal PathLabs — Patient Service Centre (Arera Colony)', 'dr-lal-pathlabs-arera-colony-bhopal', 'healthcare', 'Diagnostic Centre & Pathology Lab', 'No. E7/MX/159, Arera Colony, Bhopal, Madhya Pradesh 462016', 'Arera Colony', 23.206735, 77.433755, '+91-8037117842', 'https://labs.lalpathlabs.com/dr-lal-pathlabs-patient-service-centre-diagnostic-centre-arera-colony-bhopal-530738/Home', 'https://labs.lalpathlabs.com/dr-lal-pathlabs-patient-service-centre-diagnostic-centre-arera-colony-bhopal-530738/Home'),
+    ('Dr. Lal PathLabs — Patient Service Centre (Kolar Road)', 'dr-lal-pathlabs-kolar-road-bhopal', 'healthcare', 'Diagnostic Centre & Pathology Lab', 'Plot No. 6 & 7, Ground and 3rd Floor, Mandakini Housing Society, Kolar Road, Bhopal, Madhya Pradesh 462042', 'Kolar Road', 23.182971, 77.4174101, '+91-8071891611', 'https://labs.lalpathlabs.com/dr-lal-pathlabs-patient-service-centre-diagnostic-centre-kolar-road-bhopal-289011/Home', 'https://labs.lalpathlabs.com/dr-lal-pathlabs-patient-service-centre-diagnostic-centre-kolar-road-bhopal-289011/Home'),
+    ('Dr. Lal PathLabs — Patient Service Centre (Bittan Market)', 'dr-lal-pathlabs-bittan-market-bhopal', 'healthcare', 'Diagnostic Centre & Pathology Lab', 'Shop 2, Bittan Market, Bhopal, Madhya Pradesh 462001', 'Bittan Market', 23.218044, 77.428338, '+91-8071372093', 'https://labs.lalpathlabs.com/dr-lal-pathlabs-patient-service-centre-diagnostic-centre-bittan-market-bhopal-290376/Home', 'https://labs.lalpathlabs.com/dr-lal-pathlabs-patient-service-centre-diagnostic-centre-bittan-market-bhopal-290376/Home'),
+    ('Redcliffe Labs (Kolar Road)', 'redcliffe-labs-kolar-road-bhopal', 'healthcare', 'Diagnostic Centre & Pathology Lab', 'Shop No. 22-23, Lower Ground Floor, CI Square Mall, Kolar Road, Bhopal, Madhya Pradesh 462042', 'Kolar Road', 23.172179, 77.41741, '079-69285776', 'https://redcliffelabs.com/centre/redcliffe-labs-in-madhya-pradesh-bhopal-kolar-road-19169/Home', 'https://redcliffelabs.com/centre/redcliffe-labs-in-madhya-pradesh-bhopal-kolar-road-19169/Home'),
+    ('Lakme Salon (10 Number Market)', 'lakme-salon-10-number-market-arera-colony-bhopal', 'personal_care', 'Beauty Salon', 'No. E/3/53, 1st Floor, 10 No. Market, Arera Colony, Bhopal, Madhya Pradesh 462016', 'Arera Colony', 23.2159119, 77.4361385, '+91-84012-19944', 'https://salons.lakmesalon.in/lakme-salon-for-him-and-her-in-road-no-10-arera-colony-bhopal-beauty-parlour-arera-colony-bhopal-447944/Home', 'https://salons.lakmesalon.in/lakme-salon-for-him-and-her-in-road-no-10-arera-colony-bhopal-beauty-parlour-arera-colony-bhopal-447944/Home'),
+    ('Lakme Salon (DB City Mall, MP Nagar)', 'lakme-salon-db-city-mall-mp-nagar-bhopal', 'personal_care', 'Beauty Salon', 'No. 27, Lower Ground, DB Mall, Zone-I, Maharana Pratap Nagar, Bhopal, Madhya Pradesh 462011', 'MP Nagar', 23.232615, 77.429836, '+91-88792-47705', 'https://salons.lakmesalon.in/lakme-salon-for-him-and-her-in-db-city-mall-mp-nagar-bhopal-db-city-mall-mp-nagar-bhopal-beauty-parlour-maharana-pratap-nagar-bhopal-349829/Home', 'https://salons.lakmesalon.in/lakme-salon-for-him-and-her-in-db-city-mall-mp-nagar-bhopal-db-city-mall-mp-nagar-bhopal-beauty-parlour-maharana-pratap-nagar-bhopal-349829/Home'),
+    ('Lakme Salon (Vidya Nagar)', 'lakme-salon-vidya-nagar-bhopal', 'personal_care', 'Beauty Salon', '5 & 1/B, 1st Floor, Near Barkatullah University, Narmadapuram Road, Sector A, Vidya Nagar, Bhopal, Madhya Pradesh 462026', 'Vidya Nagar', 23.1970187, 77.4482012, '+91-88795-33634', 'https://salons.lakmesalon.in/lakme-salon-for-him-and-her-in-vidya-nagar-bhopal-vidya-nagar-bhopal-beauty-parlour-sector-a-vidya-nagar-bhopal-349805/Home', 'https://salons.lakmesalon.in/lakme-salon-for-him-and-her-in-vidya-nagar-bhopal-vidya-nagar-bhopal-beauty-parlour-sector-a-vidya-nagar-bhopal-349805/Home'),
+    ('Naturals Salon (Arera Colony)', 'naturals-salon-arera-colony-bhopal', 'personal_care', 'Beauty Salon', 'No. E/2/71, 1st Floor, Arera Colony, Bhopal, Madhya Pradesh 462016', 'Arera Colony', 23.2189381, 77.4346748, '+91-755-2466271', 'https://salons.naturals.in/naturals-salon-beauty-salons-arera-colony-bhopal-323956/Home', 'https://salons.naturals.in/naturals-salon-beauty-salons-arera-colony-bhopal-323956/Home'),
+    ('Toni & Guy (Arera Colony)', 'toni-and-guy-arera-colony-bhopal', 'personal_care', 'Hair & Beauty Salon', 'First Floor, E-4/30, Manjeet Collection Building, 10 No. Stop, E-4, Arera Colony, Bhopal, Madhya Pradesh 462016', 'Arera Colony', 23.214432, 77.432557, '+91-755-4233355', 'https://toniandguy.com/pages/bhopal', 'https://toniandguy.com/pages/bhopal'),
+    ('Nikky Bawa Medi Salon (Lalghati)', 'nikky-bawa-medi-salon-lalghati-bhopal', 'personal_care', 'Beauty Salon & Medi Spa', '2nd Floor, Alark Square, Airport Road, Lalghati, Bhopal, Madhya Pradesh 462030', 'Lalghati', NULL, NULL, '+91-98935-44778', 'https://nikkybawamedisalon.in/', 'https://nikkybawamedisalon.in/contact-us/'),
+    ('Flesh Fitness Club (MP Nagar)', 'flesh-fitness-club-mp-nagar-bhopal', 'personal_care', 'Gym & Fitness Centre', 'B63B, Sector B, Kasturba Nagar, Habibganj (Near Chetak Bridge, MP Nagar), Bhopal, Madhya Pradesh 462023', 'MP Nagar', NULL, NULL, '+91-76976-54911', 'https://ffcbhopal.fit/', 'https://ffcbhopal.fit/#mpnagar'),
+    ('Gold''s Gym (Rohit Nagar)', 'golds-gym-rohit-nagar-bhopal', 'personal_care', 'Gym & Fitness Centre', 'Level-5, Virasha STC, Above Barbeque Nation, Bawadiya Kalan Main Road, Opposite Mahindra Petrol Pump, Rohit Nagar, Bhopal, Madhya Pradesh 462026', 'Rohit Nagar', NULL, NULL, '0755-4909164', 'https://goldsgym.in/our-gyms/gold-s-gym-bhopal-virasha-stc/', 'https://goldsgym.in/our-gyms/gold-s-gym-bhopal-virasha-stc/'),
+    ('The Arera Club (Gymnasium)', 'the-arera-club-tulsi-nagar-bhopal', 'personal_care', 'Fitness Club & Gymnasium', 'Opposite Mayur Park, Tulsi Nagar, Link Road No. 1, Bhopal, Madhya Pradesh 462003', 'Tulsi Nagar', NULL, NULL, '0755-2557294', 'https://www.areraclub.org/', 'https://www.areraclub.org/'),
+    ('Lenskart — MP Nagar Zone 2', 'lenskart-mp-nagar-zone-2-bhopal', 'personal_care', 'Optical Store & Eye Care', 'Plot No. 75, Zone 2, Raymond Showroom Lane, In Front of Domino''s Pizza, Maharana Pratap Nagar, Bhopal, Madhya Pradesh 462011', 'MP Nagar', 23.2319476, 77.4355671, '+91-74288-90206', 'https://www.lenskart.com/stores/optometrist-sunglasses-mp-nagar-bhopal-61188/home', 'https://www.lenskart.com/stores/optometrist-sunglasses-mp-nagar-bhopal-61188/home'),
+    ('Lenskart — DB Mall (MP Nagar)', 'lenskart-db-mall-mp-nagar-bhopal', 'personal_care', 'Optical Store & Eye Care', 'Shop No. S1 C, Second Floor, DB Mall, Arera Hills, Maharana Pratap Nagar, Besides Crossword and Hamleys, Bhopal, Madhya Pradesh 462011', 'MP Nagar', 23.23256, 77.43019, '+91-74288-91307', 'https://www.lenskart.com/stores/optometrist-sunglasses-maharana-pratap-nagar-bhopal-61031/home', 'https://www.lenskart.com/stores/optometrist-sunglasses-maharana-pratap-nagar-bhopal-61031/home'),
+    ('Lenskart — Bittan Market', 'lenskart-bittan-market-arera-colony-bhopal', 'personal_care', 'Optical Store & Eye Care', 'Shop No. E5/3, Bittan Market, Arera Colony, Habib Gunj Chowk, In Front of Habib Gunj Police Station, Bhopal, Madhya Pradesh 462016', 'Bittan Market', 23.216163, 77.426853, '+91-80423-00935', 'https://www.lenskart.com/stores/lenskart-com-bittan-market-bhopal-optometrists-arera-colony-bhopal-74121/home', 'https://www.lenskart.com/stores/lenskart-com-bittan-market-bhopal-optometrists-arera-colony-bhopal-74121/home'),
+    ('Lenskart — Kohefiza', 'lenskart-kohefiza-bhopal', 'personal_care', 'Optical Store & Eye Care', 'Shop No. 3 & 4, Sai Mehandi Apartment, Kohefiza Main Road, Adjacent to Reliance Smart, Bhopal, Madhya Pradesh 462001', 'Kohefiza', 23.266224, 77.379553, '+91-89294-40490', 'https://www.lenskart.com/stores/lenskart-com-kohefiza-kohefiza-bhopal-466778/home', 'https://www.lenskart.com/stores/lenskart-com-kohefiza-kohefiza-bhopal-466778/home'),
+    ('Titan Eye+ — New Market', 'titan-eye-plus-new-market-bhopal', 'personal_care', 'Optical Store & Eye Care', 'Shop No. 6, Malviya Nagar, Near World of Titan, Rajbhawan Road, New Market, Bhopal, Madhya Pradesh 462003', 'New Market', NULL, NULL, NULL, 'https://www.titaneyeplus.com/stores/india/madhya-pradesh/bhopal/titan-eye-malviya-nagar', 'https://www.titaneyeplus.com/stores/india/madhya-pradesh/bhopal/titan-eye-malviya-nagar'),
+    ('The Optical Planet — Bittan Market', 'the-optical-planet-bittan-market-bhopal', 'personal_care', 'Optical Store & Eye Care', 'E-5/16, Raksha Tower, Opposite Habibganj Police Station, Bittan Market, Arera Colony, Bhopal, Madhya Pradesh 462016', 'Bittan Market', 23.2173241, 77.4250418, '+91-88786-22343', 'https://theopticalplanet.com/', 'https://theopticalplanet.com/'),
+    ('My Computers', 'my-computers-mp-nagar-zone-1-bhopal', 'home_services', 'Computer & Laptop Repair', '13A, Ground Floor, Corner Shoppe, In Front of Ceat Tyre, Near Jyoti Cinema Square, Zone-I, Maharana Pratap Nagar, Bhopal, Madhya Pradesh 462023', 'MP Nagar', NULL, NULL, '+91-99774-48806', 'https://mycomputers.in/', 'https://mycomputers.in/'),
+    ('Repair Junction', 'repair-junction-new-market-bhopal', 'home_services', 'Computer & Laptop Repair', 'Plot No. 10, In Front of TT Nagar Thana, New Market, Bhopal, Madhya Pradesh 462003', 'New Market', NULL, NULL, '+91-92000-50500', 'https://repairjunction.in/', 'https://repairjunction.in/'),
+    ('S A Venture — Samsung Authorized Service Center', 'sa-venture-samsung-authorized-service-arera-colony-bhopal', 'home_services', 'Mobile & Device Repair', 'Shop No. E-4/178, E-4, Arera Colony, Bhopal, Madhya Pradesh 462016', 'Arera Colony', 23.215275, 77.4348566, '+91-90090-08146', 'https://servicecenter.samsungdigitalservicecenter.com/authorised-samsung-service-center-s-a-venture-mobile-phone-repair-shop-arera-colony-bhopal-237623/Home', 'https://servicecenter.samsungdigitalservicecenter.com/authorised-samsung-service-center-s-a-venture-mobile-phone-repair-shop-arera-colony-bhopal-237623/Home'),
+    ('Samsung Experience Store (Bittan Market)', 'samsung-experience-store-bittan-market-bhopal', 'home_services', 'Mobile & Electronics Service', 'Shop No. 15, Tawa Complex, Bittan Market, Opposite Axis Bank, Bhopal, Madhya Pradesh 462016', 'Bittan Market', 23.2156101, 77.4312501, '+91-82911-48816', 'https://www.samsungexclusivestores.in/samsung-experience-store-bittan-market-mobile-phone-shop-bittan-market-bhopal-79094/Home', 'https://www.samsungexclusivestores.in/samsung-experience-store-bittan-market-mobile-phone-shop-bittan-market-bhopal-79094/Home'),
+    ('Samsung Experience Store (MP Nagar)', 'samsung-experience-store-mp-nagar-bhopal', 'home_services', 'Mobile & Electronics Service', 'Plot No. 162, G/1, Ashirwad Complex, Zone-I, MP Nagar, Bhopal, Madhya Pradesh 462011', 'MP Nagar', 23.2358601, 77.433801, '+91-82919-00683', 'https://www.samsungexclusivestores.in/samsung-experience-store-mp-nagar-mobile-phone-shop-mp-nagar-bhopal-79402/Home', 'https://www.samsungexclusivestores.in/samsung-experience-store-mp-nagar-mobile-phone-shop-mp-nagar-bhopal-79402/Home'),
+    ('iVenus — Apple Authorised Reseller (Vidya Nagar)', 'ivenus-apple-authorised-service-vidya-nagar-bhopal', 'home_services', 'Mobile & Laptop Authorized Service', '121 & 129, Sector-B, Vidya Nagar, Opposite Barkatullah University, Hoshangabad Road, Bhopal, Madhya Pradesh 462026', 'Vidya Nagar', 23.1958042, 77.4491073, '+91-70660-44464', 'https://ivenus.in/stores/apple-authorised-reseller-vidyanagar-bhopal', 'https://ivenus.in/stores/apple-authorised-reseller-vidyanagar-bhopal'),
+    ('iVenus — Apple Authorised Reseller (TT Nagar / New Market)', 'ivenus-apple-authorised-reseller-tt-nagar-bhopal', 'home_services', 'Mobile & Laptop Authorized Service', 'Shop No. C-18, Ground Floor, Block C, Srishti CBD, Gammon Mall, Building No. 3, South T.T. Nagar, New Market, Bhopal, Madhya Pradesh 462003', 'TT Nagar', 23.2330188, 77.4042863, '+91-92230-05280', 'https://ivenus.in/stores/apple-authorised-reseller-new-market-bhopal', 'https://ivenus.in/stores/apple-authorised-reseller-new-market-bhopal'),
+    ('C I Hyundai (Koh-e-Fiza / Lalghati)', 'ci-hyundai-service-lalghati-bhopal', 'automotive', 'Car Service Centre', 'B-1, Koh-e-Fiza, Main Road BDA Colony, Near Sanghi Bajaj, Lalghati, Bhopal, Madhya Pradesh 462030', 'Kohefiza', NULL, NULL, '+91-77250-18705', 'https://cihyundai.in/', 'https://cigroupindia.com/contact-us.html'),
+    ('Surjeet Hyundai (Chunabhatti / Kolar Road)', 'surjeet-hyundai-service-kolar-road-bhopal', 'automotive', 'Car Service Centre', '26-27, Amaltas Colony, Chunabhatti Square, Near Shahpura, Kolar Road, Bhopal, Madhya Pradesh 462016', 'Kolar Road', 23.199619, 77.4167674, NULL, NULL, 'https://www.cardekho.com/hyundai/bhopal/cardealers/surjeet-hyundaichuna-bhatti-188772.htm'),
+    ('Varenyam Motor Car — Tata Motors (Lalghati)', 'varenyam-motor-car-tata-service-lalghati-bhopal', 'automotive', 'Car Service Centre', 'Ward No. 04, Indore Road, Halalpura, Huzur, Lalghati, Bhopal, Madhya Pradesh 462030', 'Lalghati', 23.273279, 77.3650785, '+91-91672-52886', 'https://dealer-locator.cars.tatamotors.com/tata-motors-cars-showroom-varenyam-motor-car-lalghati-car-dealer-lalghati-bhopal-423415/Home', 'https://dealer-locator.cars.tatamotors.com/tata-motors-cars-showroom-varenyam-motor-car-lalghati-car-dealer-lalghati-bhopal-423415/Home'),
+    ('Varenyam Motor Car — Tata Motors (JK Road)', 'varenyam-motor-car-tata-jk-road-bhopal', 'automotive', 'Car Service Centre', 'No. 56/57, Govindpura Industrial Area, JK Road, Bhopal, Madhya Pradesh 462023', 'JK Road', 23.2590401, 77.4568801, '+91-75060-06519', 'https://dealer-locator.cars.tatamotors.com/tata-motors-cars-showroom-varenyam-motor-car-jk-road-car-dealer-jk-road-bhopal-78371/Home', 'https://dealer-locator.cars.tatamotors.com/tata-motors-cars-showroom-varenyam-motor-car-jk-road-car-dealer-jk-road-bhopal-78371/Home'),
+    ('BGS Honda — Two-Wheeler Service (Kolar Road)', 'bgs-honda-kolar-road-bhopal', 'automotive', 'Two-Wheeler Service Centre', 'Opposite Rose Marry School, Banjari Square, Kolar Road, Bhopal, Madhya Pradesh', 'Kolar Road', 23.1781697, 77.4006004, '0755-4038111', 'https://www.bgshonda.com/', 'https://www.bgshonda.com/contact-us/'),
+    ('The Raymond Shop & Made to Measure (Arera Colony)', 'the-raymond-shop-arera-colony-bhopal', 'home_services', 'Bespoke Tailor & Menswear', 'No. 105, Ground Floor, Vandematram Square, Near ICICI Bank, E-4, Arera Colony, Bhopal, Madhya Pradesh 462016', 'Arera Colony', 23.2143768, 77.4317844, '080-44939248', 'https://www.promanage.biz/raymond-limited/clothing-shop-in-arera-colony-bhopal-11739999-profile', 'https://www.promanage.biz/raymond-limited/clothing-shop-in-arera-colony-bhopal-11739999-profile'),
+    ('The Raymond Shop (Kolar Road)', 'the-raymond-shop-kolar-road-bhopal', 'home_services', 'Bespoke Tailor & Menswear', 'Drishti Plaza, Ground Floor, Mandakini, Kolar Road, Sarvdharm Colony, Opposite Ultimate Arcade, Bhopal, Madhya Pradesh 462042', 'Kolar Road', 23.1854927, 77.4175607, '080-44939067', 'https://www.promanage.biz/raymond-limited/clothing-shop-in-kolar-rd-bhopal-11498320-profile', 'https://www.promanage.biz/raymond-limited/clothing-shop-in-kolar-rd-bhopal-11498320-profile'),
+    ('Cleanzit Dry Cleaning & Laundry (Gulmohar)', 'cleanzit-dry-cleaning-gulmohar-bhopal', 'home_services', 'Dry Cleaning & Laundry Service', '108, Doorsanchar Nagar, Near Hotel Radisson, Gulmohar, Bhopal, Madhya Pradesh 462039', 'Gulmohar', NULL, NULL, '+91-77778-18187', 'https://www.cleanzit.co.in/', 'https://www.cleanzit.co.in/stores.html#outlet-gulmohar'),
+    ('Cleanzit Dry Cleaning & Laundry (Kolar Road)', 'cleanzit-dry-cleaning-kolar-road-bhopal', 'home_services', 'Dry Cleaning & Laundry Service', 'Shop No. GF-04, Shiv Sai Plaza, Danish Square, Kolar Road, Bhopal, Madhya Pradesh', 'Kolar Road', NULL, NULL, '+91-77778-18187', 'https://www.cleanzit.co.in/', 'https://www.cleanzit.co.in/stores.html#outlet-kolar'),
+    ('Cleanzit Dry Cleaning & Laundry (Shahpura)', 'cleanzit-dry-cleaning-shahpura-bhopal', 'home_services', 'Dry Cleaning & Laundry Service', 'Shop No. 5, Aashiyana Aangan, Thana Road, Near Shahpura, Bhopal, Madhya Pradesh', 'Shahpura', NULL, NULL, '+91-77778-18187', 'https://www.cleanzit.co.in/', 'https://www.cleanzit.co.in/stores.html#outlet-shahpura'),
+    ('IFB Point (MP Nagar)', 'ifb-point-mp-nagar-bhopal', 'home_services', 'Home Appliance Sales & Service', '132-B, Ground Floor, Zone-1, MP Nagar, Bhopal, Madhya Pradesh 462023', 'MP Nagar', 23.23416, 77.43417, '+91-93408-56440', 'https://www.ifbappliances.com/storelocator/madhya-pradesh/bhopal/ifb-point-1011756', 'https://www.ifbappliances.com/storelocator/madhya-pradesh/bhopal/ifb-point-1011756')
 )
 SELECT
   c.name,
@@ -77,6 +80,9 @@ SELECT
   c.category,
   c.subcategory,
   c.locality,
+  c.lat AS candidate_lat,
+  c.lng AS candidate_lng,
+  c.source_url AS candidate_source_url,
   CASE WHEN existing.id IS NULL THEN 'WOULD_INSERT' ELSE 'SKIP_DUPLICATE' END AS preview_action,
   existing.id AS matched_existing_id,
   existing.name AS matched_existing_name,
@@ -148,9 +154,9 @@ LEFT JOIN LATERAL (
 ) existing ON true
 ORDER BY preview_action DESC, c.category, c.subcategory, c.name;
 
--- -----------------------------------------------------------------------------
--- QUERY 2: POST-IMPORT SECURITY, CATEGORY & DUPLICATE INTEGRITY VERIFICATION
--- -----------------------------------------------------------------------------
+-- =============================================================================
+-- QUERY 2 (RUN AFTER MIGRATION): POST-IMPORT SECURITY & INTEGRITY VERIFICATION
+-- =============================================================================
 WITH imported AS (
   SELECT *
   FROM public.businesses
@@ -180,31 +186,50 @@ report_rows AS (
   SELECT
     0 AS sort_group,
     'SUMMARY' AS section,
-    count(*)::text AS metric_label,
+    count(imported.id)::text AS metric_label,
     format(
       'total_imported=%s | unverified=%s | non_bookable=%s | owner_null=%s | non_demo=%s | has_source_url=%s | with_phone=%s | with_website=%s | with_coords=%s | fake_children=%s | dup_groups=%s',
-      count(*),
-      count(*) FILTER (WHERE status::text = 'unverified' AND COALESCE(verification_status, '') = 'unverified'),
-      count(*) FILTER (WHERE booking_enabled = false),
-      count(*) FILTER (WHERE owner_id IS NULL),
-      count(*) FILTER (WHERE COALESCE(is_demo, false) = false),
-      count(*) FILTER (WHERE source_url IS NOT NULL AND source_url ~ '^https?://'),
-      count(*) FILTER (WHERE COALESCE(to_jsonb(imported) ->> 'public_phone', to_jsonb(imported) ->> 'phone', '') <> ''),
-      count(*) FILTER (WHERE COALESCE(website, '') <> ''),
-      count(*) FILTER (WHERE lat IS NOT NULL AND lng IS NOT NULL),
+      count(imported.id),
+      count(imported.id) FILTER (
+        WHERE imported.status::text = 'unverified'
+          AND COALESCE(to_jsonb(imported) ->> 'verification_status', '') = 'unverified'
+      ),
+      count(imported.id) FILTER (WHERE imported.booking_enabled = false),
+      count(imported.id) FILTER (WHERE imported.owner_id IS NULL),
+      count(imported.id) FILTER (
+        WHERE COALESCE((to_jsonb(imported) ->> 'is_demo')::boolean, false) = false
+      ),
+      count(imported.id) FILTER (
+        WHERE COALESCE(to_jsonb(imported) ->> 'source_url', '') ~ '^https?://'
+      ),
+      count(imported.id) FILTER (
+        WHERE COALESCE(to_jsonb(imported) ->> 'public_phone', to_jsonb(imported) ->> 'phone', '') <> ''
+      ),
+      count(imported.id) FILTER (
+        WHERE COALESCE(to_jsonb(imported) ->> 'website', '') <> ''
+      ),
+      count(imported.id) FILTER (WHERE imported.lat IS NOT NULL AND imported.lng IS NOT NULL),
       (cc.fake_services + cc.fake_counters + cc.fake_products + cc.fake_tokens + cc.fake_orders),
       dc.duplicate_name_locality_groups
     ) AS details,
     CASE
-      WHEN count(*) FILTER (WHERE status::text <> 'unverified' OR COALESCE(verification_status, '') <> 'unverified' OR booking_enabled = true OR owner_id IS NOT NULL OR COALESCE(is_demo, false) = true) = 0
+      WHEN count(imported.id) = 0 THEN 'PENDING_IMPORT'
+      WHEN count(imported.id) FILTER (
+        WHERE imported.status::text <> 'unverified'
+           OR COALESCE(to_jsonb(imported) ->> 'verification_status', '') <> 'unverified'
+           OR imported.booking_enabled = true
+           OR imported.owner_id IS NOT NULL
+           OR COALESCE((to_jsonb(imported) ->> 'is_demo')::boolean, false) = true
+           OR COALESCE(to_jsonb(imported) ->> 'source_url', '') !~ '^https?://'
+      ) = 0
        AND (cc.fake_services + cc.fake_counters + cc.fake_products + cc.fake_tokens + cc.fake_orders) = 0
        AND dc.duplicate_name_locality_groups = 0
       THEN 'PASS'
       ELSE 'FAIL'
     END AS audit_result
-  FROM imported
-  CROSS JOIN child_counts cc
+  FROM child_counts cc
   CROSS JOIN dup_check dc
+  LEFT JOIN imported ON true
   GROUP BY cc.fake_services, cc.fake_counters, cc.fake_products, cc.fake_tokens, cc.fake_orders, dc.duplicate_name_locality_groups
 
   UNION ALL
@@ -212,16 +237,21 @@ report_rows AS (
   SELECT
     1 AS sort_group,
     'CATEGORY_BREAKDOWN' AS section,
-    format('%s / %s', category, COALESCE(subcategory, 'N/A')) AS metric_label,
+    format('%s / %s', imported.category, COALESCE(imported.subcategory, 'N/A')) AS metric_label,
     format(
-      'count=%s | with_phone=%s | with_website=%s',
+      'count=%s | with_phone=%s | with_website=%s | with_coords=%s',
       count(*),
-      count(*) FILTER (WHERE COALESCE(to_jsonb(imported) ->> 'public_phone', to_jsonb(imported) ->> 'phone', '') <> ''),
-      count(*) FILTER (WHERE COALESCE(website, '') <> '')
+      count(*) FILTER (
+        WHERE COALESCE(to_jsonb(imported) ->> 'public_phone', to_jsonb(imported) ->> 'phone', '') <> ''
+      ),
+      count(*) FILTER (
+        WHERE COALESCE(to_jsonb(imported) ->> 'website', '') <> ''
+      ),
+      count(*) FILTER (WHERE imported.lat IS NOT NULL AND imported.lng IS NOT NULL)
     ) AS details,
     'INFO' AS audit_result
   FROM imported
-  GROUP BY category, subcategory
+  GROUP BY imported.category, imported.subcategory
 )
 SELECT section, metric_label, details, audit_result
 FROM report_rows

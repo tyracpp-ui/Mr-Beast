@@ -1,4 +1,4 @@
-import { Heart, List, Map as MapIcon, Search, X } from 'lucide-react';
+import { Clock, Heart, List, Map as MapIcon, Phone, Search, ShieldCheck, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
@@ -11,6 +11,7 @@ import { OrbitalGridEmblem } from '../../components/CinematicVisuals';
 import { useAuth } from '../../contexts/AuthContext';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { useLocationContext } from '../../contexts/LocationContext';
+import { BHOPAL_46_ENRICHED_BUSINESSES } from '../../data/bhopalEnrichedDirectory';
 import {
   HEALTHCARE_SUBFILTERS,
   SERVICE_CATEGORIES,
@@ -24,6 +25,10 @@ import { RADIUS_OPTIONS, type RadiusOptionValue } from '../../lib/location';
 import type { RankedBusinessItem } from '../../lib/ranking';
 import { isSupabaseConfigured } from '../../lib/supabase';
 import { businessService, type DemoListingFilter } from '../../services';
+
+const BHOPAL_DIRECTORY_LOCALITIES = Array.from(
+  new Set(BHOPAL_46_ENRICHED_BUSINESSES.map((b) => b.locality).filter(Boolean))
+).sort((a, b) => a.localeCompare(b));
 
 const LIST_PAGE_SIZE = 12;
 const MAP_PAGE_SIZE = 200;
@@ -50,6 +55,11 @@ export function ExplorePage() {
     initialCategory
   );
   const [healthcareSubfilter, setHealthcareSubfilter] = useState<HealthcareSubfilter>(initialSub);
+  const [selectedSubcategory, setSelectedSubcategory] = useState<string>('');
+  const [selectedLocalityFilter, setSelectedLocalityFilter] = useState<string>('');
+  const [openNowOnly, setOpenNowOnly] = useState(false);
+  const [verifiedInfoOnly, setVerifiedInfoOnly] = useState(false);
+  const [hasPublicContactOnly, setHasPublicContactOnly] = useState(false);
   const [radiusKm, setRadiusKm] = useState<RadiusOptionValue>(null);
   const [demoFilter, setDemoFilter] = useState<DemoListingFilter>('all');
   const [favoritesOnly, setFavoritesOnly] = useState(false);
@@ -95,9 +105,14 @@ export function ExplorePage() {
     const result = await businessService.searchBusinesses({
       query: appliedQuery,
       category: selectedCategory,
+      subcategory: selectedSubcategory || null,
       healthcareSubfilter: selectedCategory === 'healthcare' ? healthcareSubfilter : 'all',
       userCoords: location.coords,
       localityName: location.source === 'locality' ? location.label : null,
+      localityFilter: selectedLocalityFilter || null,
+      openNowOnly,
+      verifiedInfoOnly,
+      hasPublicContactOnly,
       radiusKm,
       demoFilter,
       page: effectivePage,
@@ -129,10 +144,15 @@ export function ExplorePage() {
   }, [
     appliedQuery,
     selectedCategory,
+    selectedSubcategory,
     healthcareSubfilter,
     location.coords,
     location.label,
     location.source,
+    selectedLocalityFilter,
+    openNowOnly,
+    verifiedInfoOnly,
+    hasPublicContactOnly,
     radiusKm,
     demoFilter,
     effectivePage,
@@ -142,6 +162,21 @@ export function ExplorePage() {
   useEffect(() => {
     void fetchBusinesses();
   }, [fetchBusinesses]);
+
+  const availableSubcategories = useMemo(() => {
+    const set = new Set<string>();
+    for (const rec of BHOPAL_46_ENRICHED_BUSINESSES) {
+      if (!selectedCategory || rec.category === selectedCategory) {
+        if (rec.subcategory) set.add(rec.subcategory);
+      }
+    }
+    for (const item of items) {
+      if (item.subcategory && (!selectedCategory || item.category === selectedCategory)) {
+        set.add(item.subcategory);
+      }
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [selectedCategory, items]);
 
   const displayedItems = useMemo(() => {
     if (!favoritesOnly) return items;
@@ -166,6 +201,7 @@ export function ExplorePage() {
 
   const handleSelectCategory = (catId: ServiceCategoryId | null) => {
     setSelectedCategory(catId);
+    setSelectedSubcategory('');
     if (catId !== 'healthcare') {
       setHealthcareSubfilter('all');
     }
@@ -397,6 +433,106 @@ export function ExplorePage() {
           </div>
         </div>
 
+        {/* Enriched Directory Filters: Locality, Subcategory, Open Now (IST), Verified Info, Public Contact */}
+        <div className="flex flex-wrap items-center gap-2.5 pt-3 border-t border-[var(--sq-border-subtle)]">
+          <div className="flex items-center gap-1.5">
+            <label htmlFor="explore-locality-filter" className="text-xs font-semibold text-[var(--sq-text-muted)] whitespace-nowrap">
+              Locality:
+            </label>
+            <select
+              id="explore-locality-filter"
+              value={selectedLocalityFilter}
+              onChange={(e) => {
+                setSelectedLocalityFilter(e.target.value);
+                setPage(1);
+              }}
+              className="sq-input min-h-[38px] rounded-xl px-3 py-1.5 text-xs font-medium"
+            >
+              <option value="">All Bhopal Localities</option>
+              {BHOPAL_DIRECTORY_LOCALITIES.map((loc) => (
+                <option key={loc} value={loc}>
+                  {loc}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {availableSubcategories.length > 0 ? (
+            <div className="flex items-center gap-1.5">
+              <label htmlFor="explore-subcategory-filter" className="text-xs font-semibold text-[var(--sq-text-muted)] whitespace-nowrap">
+                Subcategory:
+              </label>
+              <select
+                id="explore-subcategory-filter"
+                value={selectedSubcategory}
+                onChange={(e) => {
+                  setSelectedSubcategory(e.target.value);
+                  setPage(1);
+                }}
+                className="sq-input min-h-[38px] rounded-xl px-3 py-1.5 text-xs font-medium max-w-[220px]"
+              >
+                <option value="">All Subcategories</option>
+                {availableSubcategories.map((sub) => (
+                  <option key={sub} value={sub}>
+                    {sub}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : null}
+
+          <button
+            type="button"
+            onClick={() => {
+              setOpenNowOnly((prev) => !prev);
+              setPage(1);
+            }}
+            aria-pressed={openNowOnly}
+            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+              openNowOnly
+                ? 'sq-btn-primary border-transparent'
+                : 'border-[var(--sq-border-subtle)] bg-[var(--sq-surface-soft)] text-[var(--sq-text-muted)] hover:text-[var(--sq-text-strong)]'
+            }`}
+          >
+            <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Open Now (Verified Hours)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setVerifiedInfoOnly((prev) => !prev);
+              setPage(1);
+            }}
+            aria-pressed={verifiedInfoOnly}
+            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+              verifiedInfoOnly
+                ? 'sq-btn-primary border-transparent'
+                : 'border-[var(--sq-border-subtle)] bg-[var(--sq-surface-soft)] text-[var(--sq-text-muted)] hover:text-[var(--sq-text-strong)]'
+            }`}
+          >
+            <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Verified Info</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setHasPublicContactOnly((prev) => !prev);
+              setPage(1);
+            }}
+            aria-pressed={hasPublicContactOnly}
+            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+              hasPublicContactOnly
+                ? 'sq-btn-primary border-transparent'
+                : 'border-[var(--sq-border-subtle)] bg-[var(--sq-surface-soft)] text-[var(--sq-text-muted)] hover:text-[var(--sq-text-strong)]'
+            }`}
+          >
+            <Phone className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Has Public Contact</span>
+          </button>
+        </div>
+
         {/* 10 Core Service Categories as Soft Pastel Tiles */}
         <div className="space-y-3 pt-4 border-t border-[var(--sq-border-subtle)]">
           <p className="text-xs font-semibold text-[var(--sq-text-muted)]">
@@ -573,7 +709,16 @@ export function ExplorePage() {
                 ? 'Connect Supabase and publish active records in public.businesses to populate Bhopal service discovery.'
                 : 'No active businesses matched your current search, category, or radius filter. Try expanding the radius to All or clearing filters.'}
           </p>
-          {appliedQuery || selectedCategory || radiusKm !== null || demoFilter !== 'all' || favoritesOnly ? (
+          {appliedQuery ||
+          selectedCategory ||
+          selectedSubcategory ||
+          selectedLocalityFilter ||
+          openNowOnly ||
+          verifiedInfoOnly ||
+          hasPublicContactOnly ||
+          radiusKm !== null ||
+          demoFilter !== 'all' ||
+          favoritesOnly ? (
             <div className="pt-1">
               <button
                 type="button"
@@ -581,6 +726,11 @@ export function ExplorePage() {
                   setSearchInput('');
                   setAppliedQuery('');
                   setSelectedCategory(null);
+                  setSelectedSubcategory('');
+                  setSelectedLocalityFilter('');
+                  setOpenNowOnly(false);
+                  setVerifiedInfoOnly(false);
+                  setHasPublicContactOnly(false);
                   setHealthcareSubfilter('all');
                   setRadiusKm(null);
                   setDemoFilter('all');

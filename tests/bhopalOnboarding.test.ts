@@ -125,7 +125,37 @@ function normalizeTextKey(value: string): string {
     .replace(/[^a-z0-9]+/g, '');
 }
 
-test('Bhopal Real Business Onboarding migration parses cleanly into 50 unique safe unverified records', () => {
+const DISALLOWED_GENERIC_BRAND_HOMEPAGES = new Set([
+  'https://www.lenskart.com',
+  'https://www.lenskart.com/',
+  'https://www.titaneyeplus.com',
+  'https://www.titaneyeplus.com/',
+  'https://www.marutisuzuki.com',
+  'https://www.marutisuzuki.com/',
+  'https://www.hyundai.com',
+  'https://www.hyundai.com/',
+  'https://cars.tatamotors.com',
+  'https://cars.tatamotors.com/',
+  'https://www.myraymond.com',
+  'https://www.myraymond.com/',
+  'https://ucleanlaundry.com',
+  'https://ucleanlaundry.com/',
+  'https://www.ifbappliances.com',
+  'https://www.ifbappliances.com/',
+  'https://salons.lakmesalon.in/',
+  'https://www.naturalsincare.com',
+  'https://toniandguy.com/',
+  'https://jawedhabib.com/',
+  'https://goldsgym.in/',
+  'https://www.anytimefitness.co.in',
+  'https://www.ivenus.in',
+  'https://www.samsung.com/in/support/service-centre/',
+  'https://redcliffelabs.com',
+  'https://medifee.com',
+  'https://cgwebs.com',
+]);
+
+test('Bhopal Real Business Onboarding migration parses cleanly into 48 evidence-verified safe unverified records', () => {
   const migrationSql = fs.readFileSync(MIGRATION_PATH, 'utf8');
   const verificationSql = fs.readFileSync(VERIFICATION_PATH, 'utf8');
   const executableSql = migrationSql
@@ -151,19 +181,19 @@ test('Bhopal Real Business Onboarding migration parses cleanly into 50 unique sa
   assert.ok(migrationMatch, 'Could not locate VALUES block in onboarding migration');
 
   const migrationRows = parseSqlTupleBlock(migrationMatch[1]);
-  assert.equal(migrationRows.length, 50, 'Expected exactly 50 Bhopal onboarding candidates');
+  assert.equal(migrationRows.length, 48, 'Expected 48 individually audited Bhopal onboarding candidates');
 
   const verificationMatch = verificationSql.match(
     /WITH candidates\s*\([^)]+\)\s*AS\s*\(\s*VALUES\s*([\s\S]*?)\)\s*SELECT/
   );
   assert.ok(verificationMatch, 'Could not locate candidates VALUES block in verification SQL');
   const verificationRows = parseSqlTupleBlock(verificationMatch[1]);
-  assert.equal(verificationRows.length, 50, 'Verification preview SQL must mirror all 50 candidates');
+  assert.equal(verificationRows.length, 48, 'Verification preview SQL must mirror all 48 candidates');
 
   const seenSlugs = new Set<string>();
   const seenNameLocality = new Set<string>();
   const localities = new Set<string>();
-  const categorySubcategoryCounts = new Map<string, number>();
+  let verifiedCoordCount = 0;
 
   for (let idx = 0; idx < migrationRows.length; idx += 1) {
     const row = migrationRows[idx].values;
@@ -230,8 +260,31 @@ test('Bhopal Real Business Onboarding migration parses cleanly into 50 unique sa
     localities.add(locality);
     assert.equal(city, 'Bhopal');
     assert.equal(ward === null || typeof ward === 'string', true);
-    assert.equal(lat, null, 'Unverified street coordinates should remain NULL instead of guessed');
-    assert.equal(lng, null, 'Unverified street coordinates should remain NULL instead of guessed');
+
+    // Coordinates must either be BOTH null or BOTH verified inside strict Bhopal bounds (never city centroid)
+    assert.equal(
+      (lat === null) === (lng === null),
+      true,
+      `lat/lng must both be present or both NULL for ${name}`
+    );
+    if (lat !== null && lng !== null) {
+      assert.ok(
+        lat >= 23.12 && lat <= 23.34 && lng >= 77.31 && lng <= 77.52,
+        `Coordinates out of Bhopal urban bounds for ${name}: (${lat}, ${lng})`
+      );
+      assert.equal(
+        Math.abs(lat - 23.2599) < 0.0005 && Math.abs(lng - 77.4126) < 0.0005,
+        false,
+        `Generic Bhopal city-center coordinates are disallowed for ${name}`
+      );
+      assert.equal(
+        Math.abs(lat - 23.249647) < 0.0005 && Math.abs(lng - 77.426291) < 0.0005,
+        false,
+        `Generic directory centroid coordinates are disallowed for ${name}`
+      );
+      verifiedCoordCount += 1;
+    }
+
     assert.equal(publicPhone === null || typeof publicPhone === 'string', true);
 
     if (website !== null) {
@@ -245,8 +298,13 @@ test('Bhopal Real Business Onboarding migration parses cleanly into 50 unique sa
       false,
       `Source URL must be direct canonical URL, not redirect wrapper: ${sourceUrl}`
     );
+    assert.equal(
+      DISALLOWED_GENERIC_BRAND_HOMEPAGES.has(sourceUrl.trim()),
+      false,
+      `Source URL must be branch-specific, not generic brand homepage: ${sourceUrl}`
+    );
 
-    assert.equal(dataCollectedAt, '2026-12-02');
+    assert.equal(dataCollectedAt, '2026-12-03');
     assert.equal(dataSource, 'bhopal_public_directory_2026');
     assert.equal(status, 'unverified');
     assert.equal(verificationStatus, 'unverified');
@@ -282,13 +340,14 @@ test('Bhopal Real Business Onboarding migration parses cleanly into 50 unique sa
     assert.equal(vRow[3], subcategory);
     assert.equal(vRow[4], address);
     assert.equal(vRow[5], locality);
-    assert.equal(vRow[6], publicPhone);
-    assert.equal(vRow[7], website);
-    assert.equal(vRow[8], sourceUrl);
-
-    const bucketKey = `${category}:${subcategory}`;
-    categorySubcategoryCounts.set(bucketKey, (categorySubcategoryCounts.get(bucketKey) ?? 0) + 1);
+    assert.equal(vRow[6], lat);
+    assert.equal(vRow[7], lng);
+    assert.equal(vRow[8], publicPhone);
+    assert.equal(vRow[9], website);
+    assert.equal(vRow[10], sourceUrl);
   }
+
+  assert.equal(verifiedCoordCount, 36, 'Expected 36 records with verified branch-level coordinates and 12 explicit NULLs');
 
   // Verify coverage of all requested Bhopal localities
   for (const requiredLocality of [
@@ -305,11 +364,69 @@ test('Bhopal Real Business Onboarding migration parses cleanly into 50 unique sa
     assert.ok(localities.has(requiredLocality), `Missing locality coverage: ${requiredLocality}`);
   }
 
-  // Verify coverage across all 8 required domain categories
+  // Verify coverage across all 4 SmartQ top-level categories covering all 8 domain groups
   const countByCategory = (cat: string) =>
     migrationRows.filter((r) => r.values[2] === cat).length;
-  assert.equal(countByCategory('healthcare'), 14);
-  assert.equal(countByCategory('personal_care'), 18);
-  assert.equal(countByCategory('home_services'), 12);
-  assert.equal(countByCategory('automotive'), 6);
+  assert.equal(countByCategory('healthcare'), 15);
+  assert.equal(countByCategory('personal_care'), 15);
+  assert.equal(countByCategory('home_services'), 13);
+  assert.equal(countByCategory('automotive'), 5);
+});
+
+test('Bhopal onboarding preview & verification SQL avoids direct references to pre-migration optional columns', () => {
+  const verificationSql = fs.readFileSync(VERIFICATION_PATH, 'utf8');
+  const executableSql = verificationSql
+    .replace(/--[^\n]*/g, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+
+  // Strictly read-only
+  assert.equal(/\b(?:INSERT|UPDATE|DELETE|ALTER|DROP|TRUNCATE)\b/i.test(executableSql), false);
+
+  const statements = executableSql
+    .split(';')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  assert.equal(statements.length, 2, 'Expected exactly QUERY 1 and QUERY 2 statements');
+
+  const [query1, query2] = statements;
+
+  // QUERY 1 must only reference guaranteed base columns on public.businesses alias `b`
+  const businessAliasRefs = Array.from(query1.matchAll(/\bb\.([a-z_][a-z0-9_]*)\b/gi)).map((m) =>
+    m[1].toLowerCase()
+  );
+  const allowedBaseCols = new Set([
+    'id',
+    'name',
+    'slug',
+    'locality',
+    'address',
+    'status',
+    'data_source',
+    'created_at',
+  ]);
+  for (const col of businessAliasRefs) {
+    assert.ok(
+      allowedBaseCols.has(col),
+      `QUERY 1 references unexpected column b.${col} that may not exist before migration`
+    );
+  }
+  assert.equal(/\bb\.(?:source_url|website|data_collected_at|public_phone)\b/i.test(query1), false);
+  assert.ok(/\bc\.source_url\b/i.test(query1), 'QUERY 1 should preserve candidate source_url in preview output');
+
+  // QUERY 2 must access optional columns safely via to_jsonb(imported)
+  assert.ok(query2.includes("to_jsonb(imported) ->> 'source_url'"));
+  assert.ok(query2.includes("to_jsonb(imported) ->> 'website'"));
+  assert.ok(query2.includes("to_jsonb(imported) ->> 'public_phone'"));
+  assert.ok(query2.includes("to_jsonb(imported) ->> 'verification_status'"));
+  assert.ok(query2.includes("to_jsonb(imported) ->> 'is_demo'"));
+
+  // Strip string literals from QUERY 2 before checking for bare optional column identifiers
+  const query2WithoutStrings = query2.replace(/'(?:''|[^'])*'/g, "''");
+  assert.equal(
+    /\b(?:source_url|website|data_collected_at|public_phone|verification_status|is_demo)\b/i.test(
+      query2WithoutStrings
+    ),
+    false,
+    'QUERY 2 must not directly reference optional columns outside to_jsonb(imported) string keys'
+  );
 });

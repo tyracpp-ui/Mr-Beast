@@ -13,8 +13,21 @@ import {
 } from '../lib/location';
 import {
   isOpenStreetMapSourceLike,
+  isPublicDirectorySourceLike,
   resolveBusinessVerificationAndBookingFlags,
 } from '../lib/osmSafety';
+import {
+  evaluateOpenNowIst,
+  isVerifiedBhopalCoordinate,
+  type BusinessMediaAsset,
+  type DataQualityStatus,
+  type OperatingHourEntry,
+  type PublicServiceCatalogItem,
+} from '../lib/businessQualityEngine';
+import {
+  BHOPAL_46_AUDIT_BY_SLUG,
+  BHOPAL_ENRICHED_BY_SLUG,
+} from '../data/bhopalEnrichedDirectory';
 import { clampPriorityRatio, DEFAULT_PRIORITY_RATIO } from '../lib/priority';
 import { rankHealthcareBusinesses, type RankedBusinessItem } from '../lib/ranking';
 import { getSupabaseClient, sanitizeSupabaseError } from '../lib/supabase';
@@ -142,36 +155,127 @@ export function mapBusinessRow(raw: Record<string, unknown>): BusinessDiscoveryI
     }
   }
 
-  const isOsmUnverified =
-    flags.isOsm || (!flags.is_verified && flags.status === 'unverified');
+  const isPublicDirectory = isPublicDirectorySourceLike(raw);
+  const slug = toStringOrNull(raw.slug);
+  const audited =
+    isPublicDirectory && slug ? BHOPAL_ENRICHED_BY_SLUG[slug.toLowerCase()] : undefined;
+  const auditSnapshot =
+    isPublicDirectory && slug ? BHOPAL_46_AUDIT_BY_SLUG[slug.toLowerCase()] : undefined;
+
+  // Preserve strict contact stripping on OSM and generic unverified rows;
+  // allow verified public branch contacts on audited `bhopal_public_directory_2026` rows.
+  const stripUnverifiedContacts =
+    flags.isOsm || (!flags.is_verified && flags.status === 'unverified' && !isPublicDirectory);
+
+  const safeStringArray = (val: unknown): string[] =>
+    Array.isArray(val)
+      ? val.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      : [];
+
+  const rawOperatingHours = Array.isArray(raw.operating_hours)
+    ? (raw.operating_hours as OperatingHourEntry[])
+    : audited?.operating_hours;
+
+  const rawPublicServices = Array.isArray(raw.public_services)
+    ? (raw.public_services as PublicServiceCatalogItem[])
+    : audited?.public_services;
+
+  const rawMediaAssets = Array.isArray(raw.media_assets)
+    ? (raw.media_assets as BusinessMediaAsset[])
+    : audited?.media_assets;
+
+  const mergedLat = lat ?? audited?.lat ?? null;
+  const mergedLng = lng ?? audited?.lng ?? null;
+  const coordsValid = hasValidCoordinates(mergedLat, mergedLng);
+
+  const basePhotos = extractSafePhotos(raw);
+  const combinedPhotos = Array.from(
+    new Set([
+      ...basePhotos,
+      ...(rawMediaAssets ?? []).map((m) => m.url).filter((u) => Boolean(sanitizeSafeHttpUrl(u))),
+    ])
+  ).slice(0, 12);
+
+  const logoUrl =
+    sanitizeSafeHttpUrl(raw.logo_url) ??
+    rawMediaAssets?.find((m) => m.media_type === 'logo')?.url ??
+    null;
+  const coverImageUrl =
+    sanitizeSafeHttpUrl(raw.cover_image_url) ??
+    rawMediaAssets?.find((m) => m.media_type !== 'logo')?.url ??
+    null;
 
   return {
     id: String(raw.id),
-    slug: toStringOrNull(raw.slug),
+    slug,
     name,
     category: toStringOrNull(raw.category) ?? 'other',
     subcategory: toStringOrNull(raw.subcategory ?? raw.sub_category),
-    description: toStringOrNull(raw.description),
+    description: toStringOrNull(raw.description) ?? audited?.description ?? null,
     address: toStringOrNull(raw.address ?? raw.street_address),
     locality: toStringOrNull(raw.locality ?? raw.area),
+    neighbourhood: toStringOrNull(raw.neighbourhood) ?? audited?.neighbourhood ?? null,
     ward: toStringOrNull(raw.ward),
     city: toStringOrNull(raw.city),
-    lat: hasValidCoordinates(lat, lng) ? lat : null,
-    lng: hasValidCoordinates(lat, lng) ? lng : null,
-    phone: isOsmUnverified
+    pin_code: toStringOrNull(raw.pin_code) ?? audited?.pin_code ?? null,
+    lat: coordsValid ? mergedLat : null,
+    lng: coordsValid ? mergedLng : null,
+    location_accuracy:
+      (toStringOrNull(raw.location_accuracy) as BusinessDiscoveryItem['location_accuracy']) ??
+      (audited?.location_accuracy ?? (coordsValid ? 'verified_osm_poi' : 'unverified_missing')),
+    map_url: sanitizeSafeHttpUrl(raw.map_url) ?? audited?.map_url ?? null,
+    phone: stripUnverifiedContacts
       ? null
-      : toStringOrNull(raw.public_phone ?? raw.phone ?? raw.contact_phone),
-    email: isOsmUnverified ? null : toStringOrNull(raw.public_email ?? raw.email ?? raw.contact_email),
-    website: sanitizeSafeHttpUrl(raw.website ?? raw.website_url),
-    photos: extractSafePhotos(raw),
-    opening_hours: openingHours,
-    is_verified: flags.is_verified,
-    verification_status: flags.verification_status,
-    status: flags.status,
+      : toStringOrNull(raw.public_phone ?? raw.phone ?? raw.contact_phone) ?? audited?.phone ?? null,
+    secondary_phone: stripUnverifiedContacts
+      ? null
+      : toStringOrNull(raw.secondary_phone) ?? audited?.secondary_phone ?? null,
+    email: stripUnverifiedContacts
+      ? null
+      : toStringOrNull(raw.public_email ?? raw.email ?? raw.contact_email) ??
+        audited?.public_email ??
+        null,
+    whatsapp_number: stripUnverifiedContacts
+      ? null
+      : toStringOrNull(raw.whatsapp_number) ?? audited?.whatsapp_number ?? null,
+    website: sanitizeSafeHttpUrl(raw.website ?? raw.website_url) ?? audited?.website ?? null,
+    logo_url: logoUrl,
+    cover_image_url: coverImageUrl,
+    photos: combinedPhotos,
+    opening_hours: openingHours ?? audited?.opening_hours_summary ?? null,
+    opening_hours_verified:
+      typeof raw.opening_hours_verified === 'boolean'
+        ? raw.opening_hours_verified
+        : Boolean(audited?.opening_hours_verified),
+    operating_hours: rawOperatingHours,
+    public_services: rawPublicServices,
+    facilities:
+      safeStringArray(raw.facilities).length > 0
+        ? safeStringArray(raw.facilities)
+        : audited?.facilities ?? [],
+    specializations:
+      safeStringArray(raw.specializations).length > 0
+        ? safeStringArray(raw.specializations)
+        : audited?.specializations ?? [],
+    accessibility_info:
+      toStringOrNull(raw.accessibility_info) ?? audited?.accessibility_info ?? null,
+    media_assets: rawMediaAssets,
+    source_url: sanitizeSafeHttpUrl(raw.source_url) ?? audited?.source_url ?? null,
+    data_collected_at: toStringOrNull(raw.data_collected_at) ?? audited?.data_collected_at ?? null,
+    quality_status:
+      (toStringOrNull(raw.quality_status) as DataQualityStatus | null) ??
+      auditSnapshot?.qualityStatus ??
+      null,
+    data_confidence_score:
+      toNumberOrNull(raw.data_confidence_score) ?? auditSnapshot?.confidenceScore ?? null,
+    last_verified_at: toStringOrNull(raw.last_verified_at) ?? audited?.data_collected_at ?? null,
+    is_verified: isPublicDirectory ? false : flags.is_verified,
+    verification_status: isPublicDirectory ? 'unverified' : flags.verification_status,
+    status: isPublicDirectory ? 'unverified' : flags.status,
     data_source: dataSource,
-    is_demo: isDemo,
-    is_active: flags.is_active,
-    supports_smartq_booking: flags.supports_smartq_booking,
+    is_demo: isPublicDirectory ? false : isDemo,
+    is_active: isPublicDirectory ? false : flags.is_active,
+    supports_smartq_booking: isPublicDirectory ? false : flags.supports_smartq_booking,
     queue_paused: toBoolean(raw.queue_paused, false),
     no_show_grace_minutes: Math.max(1, Math.floor(toNumberOrNull(raw.no_show_grace_minutes) ?? 5)),
     priority_enabled: toBoolean(raw.priority_enabled, true),
@@ -250,11 +354,17 @@ export type DemoListingFilter = 'all' | 'real_only' | 'demo_only';
 export interface SearchBusinessesParams {
   query?: string;
   category?: ServiceCategoryId | null;
+  subcategory?: string | null;
   healthcareSubfilter?: HealthcareSubfilter;
   userCoords?: Coordinates | null;
   localityName?: string | null;
+  localityFilter?: string | null;
   radiusKm?: RadiusOptionValue;
   demoFilter?: DemoListingFilter;
+  openNowOnly?: boolean;
+  verifiedInfoOnly?: boolean;
+  hasPublicContactOnly?: boolean;
+  nowDate?: Date;
   page?: number;
   pageSize?: number;
 }
@@ -319,13 +429,46 @@ export function filterAndRankBusinesses(
     mapped = mapped.filter((b) => normalizeBusinessCategory(b.category) === params.category);
   }
 
+  if (params.subcategory && params.subcategory.trim().length > 0) {
+    const subLower = params.subcategory.trim().toLowerCase();
+    mapped = mapped.filter(
+      (b) => (b.subcategory ?? '').trim().toLowerCase() === subLower
+    );
+  }
+
+  if (params.localityFilter && params.localityFilter.trim().length > 0) {
+    mapped = mapped.filter((b) => matchesLocalityName(b.locality, params.localityFilter));
+  }
+
   if (params.category === 'healthcare' && params.healthcareSubfilter === 'hospitals') {
     mapped = mapped.filter((b) => isHospitalListing(b.category, b.subcategory, b.name));
   }
 
+  if (params.openNowOnly) {
+    const evalDate = params.nowDate ?? new Date();
+    mapped = mapped.filter((b) => {
+      if (!b.opening_hours_verified || !b.operating_hours || b.operating_hours.length === 0) {
+        return false;
+      }
+      return evaluateOpenNowIst(b.operating_hours, evalDate).isOpen === true;
+    });
+  }
+
+  if (params.verifiedInfoOnly) {
+    mapped = mapped.filter((b) => b.is_verified || b.quality_status === 'VERIFIED');
+  }
+
+  if (params.hasPublicContactOnly) {
+    mapped = mapped.filter((b) =>
+      Boolean(b.phone || b.secondary_phone || b.email || b.whatsapp_number)
+    );
+  }
+
   const withDistance = mapped.map((business) => {
     const distanceKm =
-      params.userCoords && hasValidCoordinates(business.lat, business.lng)
+      params.userCoords &&
+      hasValidCoordinates(business.lat, business.lng) &&
+      isVerifiedBhopalCoordinate(business.lat, business.lng)
         ? calculateHaversineKm(params.userCoords, {
             lat: business.lat,
             lng: business.lng as number,
@@ -436,8 +579,28 @@ export const businessService = {
       }
     };
 
-    const [publishedResult, osmBusinesses] = await Promise.all([
+    const fetchSanitizedPublicDirectory = async (): Promise<BusinessDiscoveryItem[]> => {
+      if (params.demoFilter === 'demo_only') return [];
+      try {
+        const response = await fetch('/api/public/directory-businesses', {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        });
+        if (!response.ok) return [];
+        const payload = (await response.json()) as {
+          ok?: boolean;
+          businesses?: Record<string, unknown>[];
+        };
+        if (!payload.ok || !Array.isArray(payload.businesses)) return [];
+        return payload.businesses.map(mapBusinessRow);
+      } catch {
+        return [];
+      }
+    };
+
+    const [publishedResult, publicDirectoryBusinesses, osmBusinesses] = await Promise.all([
       executeQuery(cachedStatusFilterList),
+      fetchSanitizedPublicDirectory(),
       fetchSanitizedOsmListings(),
     ]);
 
@@ -452,7 +615,7 @@ export const businessService = {
       error = retry.error;
     }
 
-    if (error && osmBusinesses.length === 0) {
+    if (error && osmBusinesses.length === 0 && publicDirectoryBusinesses.length === 0) {
       return {
         data: { items: [], page, pageSize, totalCount: 0, hasMore: false },
         error: sanitizeSupabaseError(error.message),
@@ -462,10 +625,16 @@ export const businessService = {
 
     const publishedMapped = ((data ?? []) as Record<string, unknown>[]).map(mapBusinessRow);
 
-    // Deduplicate by business id, keeping published (verified/bookable) rows authoritative
+    // Deduplicate by business id, keeping published (verified/bookable) rows authoritative,
+    // followed by audited Bhopal public directory rows, then OSM rows.
     const mergedById = new Map<string, BusinessDiscoveryItem>();
     for (const item of publishedMapped) {
       mergedById.set(item.id, item);
+    }
+    for (const dirItem of publicDirectoryBusinesses) {
+      if (!mergedById.has(dirItem.id)) {
+        mergedById.set(dirItem.id, dirItem);
+      }
     }
     for (const osmItem of osmBusinesses) {
       if (!mergedById.has(osmItem.id)) {
@@ -690,8 +859,14 @@ export const businessService = {
 
     const business = mapBusinessRow(businessRow as Record<string, unknown>);
     const isOsmListingRow = isOpenStreetMapSourceLike(business);
+    const isDirectoryListingRow = isPublicDirectorySourceLike(business);
 
-    if (!business.is_active && !isOsmUnverifiedBusiness(business) && !isOsmListingRow) {
+    if (
+      !business.is_active &&
+      !isOsmUnverifiedBusiness(business) &&
+      !isOsmListingRow &&
+      !isDirectoryListingRow
+    ) {
       return {
         status: 'disabled',
         business,
@@ -703,7 +878,7 @@ export const businessService = {
       };
     }
 
-    if (isOsmListingRow) {
+    if (isOsmListingRow || isDirectoryListingRow) {
       return {
         status: 'ok',
         business,

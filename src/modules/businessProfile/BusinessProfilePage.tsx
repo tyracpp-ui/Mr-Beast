@@ -1,13 +1,17 @@
 import {
   ArrowLeft,
+  Building2,
+  CheckCircle2,
   Clock,
   ExternalLink,
   FlaskConical,
   Globe,
   Heart,
   HeartHandshake,
+  Info,
   Mail,
   MapPin,
+  MessageCircle,
   Monitor,
   Navigation,
   Phone,
@@ -22,12 +26,19 @@ import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'reac
 import { BhopalServiceMap, PageHeader, StatusSurface } from '../../components';
 import { useAuth } from '../../contexts/AuthContext';
 import { useLanguage } from '../../contexts/LanguageContext';
+import {
+  WEEKDAY_LABELS,
+  WEEKDAY_ORDER,
+  evaluateOpenNowIst,
+  formatOperatingHourSlot,
+  isVerifiedBhopalCoordinate,
+} from '../../lib/businessQualityEngine';
 import { formatCategoryLabel } from '../../lib/categories';
 import { isDemoBusiness } from '../../lib/demo';
 import { getQueueCrowdLevel } from '../../lib/eta';
 import { useSavedItems } from '../../lib/favorites';
 import { getLocalizedTokenStatusLabel } from '../../lib/i18n';
-import { hasValidCoordinates } from '../../lib/location';
+import { isPublicDirectorySourceLike } from '../../lib/osmSafety';
 import {
   DEFAULT_PRIORITY_RATIO,
   NORMAL_PRIORITY_LEVEL,
@@ -46,6 +57,29 @@ import {
   type QueueTokenRecord,
 } from '../../services';
 import { ShopProductCatalogueSection } from './ShopProductCatalogueSection';
+
+function formatWhatsAppLink(rawPhone: string | null | undefined): string | null {
+  if (!rawPhone) return null;
+  const digits = rawPhone.replace(/\D/g, '');
+  if (digits.length < 10 || digits.length > 13) return null;
+  const normalized = digits.length === 10 ? `91${digits}` : digits;
+  return `https://wa.me/${encodeURIComponent(normalized)}`;
+}
+
+function formatQualityStatusLabel(status: string | null | undefined): string {
+  switch (status) {
+    case 'VERIFIED':
+      return 'Source Verified';
+    case 'PARTIALLY_VERIFIED':
+      return 'Partially Verified';
+    case 'NEEDS_REVIEW':
+      return 'Needs Review';
+    case 'CLOSED_OR_UNTRACEABLE':
+      return 'Closed / Untraceable';
+    default:
+      return 'Public Directory';
+  }
+}
 
 function formatFee(amount: number | null, currency: string | null): string | null {
   if (typeof amount !== 'number' || !Number.isFinite(amount)) return null;
@@ -343,15 +377,30 @@ export function BusinessProfilePage() {
   const { business, services, counters, products } = bundle;
   const favorited = isFavorite(business.id);
 
-  const hasCoords = hasValidCoordinates(business.lat, business.lng);
-  const fullLocationLine = [business.address, business.locality, business.city]
+  const hasCoords = isVerifiedBhopalCoordinate(business.lat, business.lng);
+  const fullLocationLine = [
+    business.address,
+    business.neighbourhood,
+    business.locality,
+    business.city,
+    business.pin_code ? `PIN ${business.pin_code}` : null,
+  ]
     .filter(Boolean)
     .join(', ');
 
   const isOsmUnverified = isOsmUnverifiedBusiness(business);
-  const bookingAllowed = business.is_verified && business.supports_smartq_booking && !isOsmUnverified;
+  const isPublicDirectory =
+    !business.is_verified && isPublicDirectorySourceLike(business);
+  const bookingAllowed =
+    business.is_verified &&
+    business.supports_smartq_booking &&
+    !isOsmUnverified &&
+    !isPublicDirectory;
   const isTemporarilyClosed =
-    business.is_verified && !isOsmUnverified && !business.supports_smartq_booking && business.queue_paused;
+    business.is_verified &&
+    !isOsmUnverified &&
+    !business.supports_smartq_booking &&
+    business.queue_paused;
   const isCustomerAccount = isAuthenticated && role === 'customer';
 
   const canBookNow =
@@ -367,10 +416,25 @@ export function BusinessProfilePage() {
   const priorityEnabled = business.priority_enabled !== false;
   const priorityRatio = clampPriorityRatio(business.priority_ratio ?? DEFAULT_PRIORITY_RATIO);
 
-  const visiblePhotos = (business.photos ?? []).filter((url) => !brokenPhotoUrls[url]);
+  const visiblePhotos = (business.photos ?? []).filter(
+    (url) => !brokenPhotoUrls[url] && url !== business.logo_url
+  );
+  const visibleLogoUrl =
+    business.logo_url && !brokenPhotoUrls[business.logo_url] ? business.logo_url : null;
+
+  const openNow =
+    business.opening_hours_verified &&
+    Array.isArray(business.operating_hours) &&
+    business.operating_hours.length > 0
+      ? evaluateOpenNowIst(business.operating_hours)
+      : null;
+
+  const showPublicContact = !isOsmUnverified && (business.is_verified || isPublicDirectory);
+  const whatsappHref = showPublicContact ? formatWhatsAppLink(business.whatsapp_number) : null;
 
   const directionsUrl = hasCoords
-    ? `https://www.openstreetmap.org/?mlat=${encodeURIComponent(
+    ? business.map_url ??
+      `https://www.openstreetmap.org/?mlat=${encodeURIComponent(
         (business.lat as number).toFixed(6)
       )}&mlon=${encodeURIComponent(
         (business.lng as number).toFixed(6)
@@ -393,6 +457,23 @@ export function BusinessProfilePage() {
       : business.average_rating;
   const computedReviewCount = Math.max(reviewsList.length, business.review_count);
 
+  const listingStatusLabel = isOsmUnverified
+    ? 'Map Listing'
+    : business.is_verified
+      ? 'Verified SmartQ Partner'
+      : isPublicDirectory
+        ? 'Unverified Directory Listing'
+        : 'Map Listing';
+
+  const headerSubtitleParts = [
+    formatCategoryLabel(business.category),
+    business.subcategory &&
+    business.subcategory.toLowerCase() !== formatCategoryLabel(business.category).toLowerCase()
+      ? business.subcategory
+      : null,
+    listingStatusLabel,
+  ].filter(Boolean);
+
   return (
     <div className="space-y-7">
       <div>
@@ -404,16 +485,25 @@ export function BusinessProfilePage() {
           <span>{t('shop.backToExplore')}</span>
         </Link>
 
-        <PageHeader
-          title={business.name}
-          description={`${formatCategoryLabel(business.category)} · ${
-            isOsmUnverified
-              ? 'Map Listing'
-              : business.is_verified
-                ? 'Verified Business'
-                : 'Map Listing'
-          }`}
-          action={
+        <div className="flex items-start gap-4">
+          {visibleLogoUrl ? (
+            <div className="h-14 w-14 sm:h-16 sm:w-16 shrink-0 rounded-2xl border border-[var(--sq-border)] bg-[var(--sq-surface)] flex items-center justify-center p-1.5 shadow-xs mt-1">
+              <img
+                src={visibleLogoUrl}
+                alt={`${business.name} official logo`}
+                referrerPolicy="no-referrer"
+                onError={() =>
+                  setBrokenPhotoUrls((prev) => ({ ...prev, [visibleLogoUrl]: true }))
+                }
+                className="max-h-full max-w-full object-contain"
+              />
+            </div>
+          ) : null}
+          <div className="min-w-0 flex-1">
+            <PageHeader
+              title={business.name}
+              description={headerSubtitleParts.join(' · ')}
+              action={
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -441,6 +531,8 @@ export function BusinessProfilePage() {
             </div>
           }
         />
+          </div>
+        </div>
       </div>
 
       {/* Demo Sandbox Notice */}
@@ -468,12 +560,20 @@ export function BusinessProfilePage() {
         </div>
       ) : null}
 
-      {/* Map Listing Notice */}
+      {/* Unverified Listing Notice */}
       {!business.is_verified && !isDemoBusiness(business) ? (
         <StatusSurface
           tone="neutral"
-          title="Map Listing — Discovery Only"
-          description="This Bhopal business is shown for local map discovery. Digital queue booking and online reservations are disabled until the business activates SmartQ."
+          title={
+            isPublicDirectory
+              ? 'Unverified Bhopal Directory Listing — Discovery Only'
+              : 'Map Listing — Discovery Only'
+          }
+          description={
+            isPublicDirectory
+              ? 'Public branch details are compiled from official business websites and verified public directories for local discovery. Digital queue token booking remains disabled until the business owner claims and verifies this listing on SmartQ.'
+              : 'This Bhopal business is shown for local map discovery. Digital queue booking and online reservations are disabled until the business activates SmartQ.'
+          }
         />
       ) : null}
 
@@ -574,11 +674,19 @@ export function BusinessProfilePage() {
         ) : !bookingAllowed ? (
           <StatusSurface
             tone="warning"
-            title={isOsmUnverified ? 'Booking Disabled (Map Listing)' : t('shop.disabledTitle')}
+            title={
+              isPublicDirectory
+                ? 'Booking Disabled Until Owner Verification'
+                : isOsmUnverified
+                  ? 'Booking Disabled (Map Listing)'
+                  : t('shop.disabledTitle')
+            }
             description={
-              isOsmUnverified
-                ? 'Digital token booking and queue reservations are disabled for Map Listings until enabled by the business.'
-                : t('shop.disabledDesc')
+              isPublicDirectory
+                ? 'SmartQ digital queue booking is locked for unverified directory listings. Contact the branch directly using the verified public contact details below.'
+                : isOsmUnverified
+                  ? 'Digital token booking and queue reservations are disabled for Map Listings until enabled by the business.'
+                  : t('shop.disabledDesc')
             }
           />
         ) : business.queue_paused ? (
@@ -743,10 +851,17 @@ export function BusinessProfilePage() {
         )}
       </section>
 
-      {/* Business Photos Gallery (only if valid photos exist in DB) */}
+      {/* Business Photos Gallery (only if valid photos exist) */}
       {visiblePhotos.length > 0 ? (
         <section className="sq-glass-card p-5 space-y-3">
-          <h2 className="text-base font-bold text-[var(--sq-text-strong)]">Photos</h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-base font-bold text-[var(--sq-text-strong)]">Official Media &amp; Photos</h2>
+            {isPublicDirectory ? (
+              <span className="text-xs text-[var(--sq-text-subtle)]">
+                Sourced from official business website
+              </span>
+            ) : null}
+          </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {visiblePhotos.map((photoUrl, idx) => (
               <div
@@ -757,6 +872,7 @@ export function BusinessProfilePage() {
                   src={photoUrl}
                   alt={`${business.name} photo ${idx + 1}`}
                   loading="lazy"
+                  referrerPolicy="no-referrer"
                   onError={() =>
                     setBrokenPhotoUrls((prev) => ({ ...prev, [photoUrl]: true }))
                   }
@@ -789,16 +905,12 @@ export function BusinessProfilePage() {
                   : 'text-[var(--sq-text-subtle)] font-semibold'
               }
             >
-              {isOsmUnverified
-                ? 'Map Listing'
-                : business.is_verified
-                  ? 'Verified by SmartQ'
-                  : 'Map Listing'}
+              {listingStatusLabel}
             </span>
           </div>
         </div>
 
-        <div className="p-5 space-y-4 text-sm">
+        <div className="p-5 space-y-5 text-sm">
           {business.description ? (
             <p className="text-[var(--sq-text)] leading-relaxed">{business.description}</p>
           ) : null}
@@ -816,13 +928,13 @@ export function BusinessProfilePage() {
               </div>
             ) : null}
 
-            {hasCoords ? (
-              <div className="flex items-start gap-2.5">
-                <Navigation className="h-4 w-4 text-[var(--sq-accent)] mt-0.5 shrink-0" aria-hidden="true" />
-                <div>
-                  <dt className="text-xs font-semibold text-[var(--sq-text-subtle)]">
-                    Coordinates &amp; Directions
-                  </dt>
+            <div className="flex items-start gap-2.5">
+              <Navigation className="h-4 w-4 text-[var(--sq-accent)] mt-0.5 shrink-0" aria-hidden="true" />
+              <div>
+                <dt className="text-xs font-semibold text-[var(--sq-text-subtle)]">
+                  Coordinates &amp; Directions
+                </dt>
+                {hasCoords ? (
                   <dd className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1">
                     <span className="font-mono text-xs text-[var(--sq-text-strong)] tabular-nums">
                       {(business.lat as number).toFixed(5)}, {(business.lng as number).toFixed(5)}
@@ -839,26 +951,74 @@ export function BusinessProfilePage() {
                       </a>
                     ) : null}
                   </dd>
-                </div>
+                ) : (
+                  <dd className="text-xs text-[var(--sq-text-subtle)] mt-0.5">
+                    Verified branch GPS pin not yet published
+                  </dd>
+                )}
               </div>
-            ) : null}
+            </div>
 
-            {!isOsmUnverified && business.phone ? (
+            {showPublicContact && business.phone ? (
               <div className="flex items-start gap-2.5">
                 <Phone className="h-4 w-4 text-[var(--sq-accent)] mt-0.5 shrink-0" aria-hidden="true" />
                 <div>
-                  <dt className="text-xs font-semibold text-[var(--sq-text-subtle)]">Phone</dt>
-                  <dd className="font-mono text-[var(--sq-text-strong)] mt-0.5">{business.phone}</dd>
+                  <dt className="text-xs font-semibold text-[var(--sq-text-subtle)]">
+                    Public Phone
+                  </dt>
+                  <dd className="mt-0.5 space-y-0.5">
+                    <a
+                      href={`tel:${business.phone.replace(/[^\d+]/g, '')}`}
+                      className="block font-mono text-[var(--sq-text-strong)] hover:text-[var(--sq-accent)] hover:underline tabular-nums"
+                    >
+                      {business.phone}
+                    </a>
+                    {business.secondary_phone ? (
+                      <a
+                        href={`tel:${business.secondary_phone.replace(/[^\d+]/g, '')}`}
+                        className="block font-mono text-xs text-[var(--sq-text-muted)] hover:text-[var(--sq-accent)] hover:underline tabular-nums"
+                      >
+                        Secondary: {business.secondary_phone}
+                      </a>
+                    ) : null}
+                  </dd>
                 </div>
               </div>
             ) : null}
 
-            {!isOsmUnverified && business.email ? (
+            {showPublicContact && business.email ? (
               <div className="flex items-start gap-2.5">
                 <Mail className="h-4 w-4 text-[var(--sq-accent)] mt-0.5 shrink-0" aria-hidden="true" />
                 <div>
-                  <dt className="text-xs font-semibold text-[var(--sq-text-subtle)]">Email</dt>
-                  <dd className="text-[var(--sq-text-strong)] mt-0.5 break-all">{business.email}</dd>
+                  <dt className="text-xs font-semibold text-[var(--sq-text-subtle)]">Public Email</dt>
+                  <dd className="mt-0.5 break-all">
+                    <a
+                      href={`mailto:${business.email}`}
+                      className="text-[var(--sq-text-strong)] hover:text-[var(--sq-accent)] hover:underline"
+                    >
+                      {business.email}
+                    </a>
+                  </dd>
+                </div>
+              </div>
+            ) : null}
+
+            {whatsappHref && business.whatsapp_number ? (
+              <div className="flex items-start gap-2.5">
+                <MessageCircle className="h-4 w-4 text-[var(--sq-accent)] mt-0.5 shrink-0" aria-hidden="true" />
+                <div>
+                  <dt className="text-xs font-semibold text-[var(--sq-text-subtle)]">WhatsApp</dt>
+                  <dd className="mt-0.5">
+                    <a
+                      href={whatsappHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-mono text-xs font-semibold text-[var(--sq-accent)] hover:underline tabular-nums"
+                    >
+                      <span>{business.whatsapp_number}</span>
+                      <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    </a>
+                  </dd>
                 </div>
               </div>
             ) : null}
@@ -867,7 +1027,7 @@ export function BusinessProfilePage() {
               <div className="flex items-start gap-2.5">
                 <Globe className="h-4 w-4 text-[var(--sq-accent)] mt-0.5 shrink-0" aria-hidden="true" />
                 <div>
-                  <dt className="text-xs font-semibold text-[var(--sq-text-subtle)]">Website</dt>
+                  <dt className="text-xs font-semibold text-[var(--sq-text-subtle)]">Official Website</dt>
                   <dd className="mt-0.5">
                     <a
                       href={business.website}
@@ -883,15 +1043,58 @@ export function BusinessProfilePage() {
               </div>
             ) : null}
 
-            {business.opening_hours ? (
-              <div className="flex items-start gap-2.5 sm:col-span-2">
-                <Clock className="h-4 w-4 text-[var(--sq-accent)] mt-0.5 shrink-0" aria-hidden="true" />
-                <div className="w-full">
-                  <dt className="text-xs font-semibold text-[var(--sq-text-subtle)]">Opening Hours</dt>
-                  {typeof business.opening_hours === 'string' ? (
-                    <dd className="text-[var(--sq-text-strong)] mt-0.5">{business.opening_hours}</dd>
+            {/* Structured 7-Day Verified Operating Hours (or Honest Unverified Notice) */}
+            <div className="flex items-start gap-2.5 sm:col-span-2 pt-2 border-t border-[var(--sq-border-subtle)]">
+              <Clock className="h-4 w-4 text-[var(--sq-accent)] mt-0.5 shrink-0" aria-hidden="true" />
+              <div className="w-full space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <dt className="text-xs font-semibold text-[var(--sq-text-subtle)]">
+                    Operating Hours (IST)
+                  </dt>
+                  {openNow ? (
+                    <span
+                      className={`text-xs font-bold ${
+                        openNow.status === 'open'
+                          ? 'text-[var(--sq-success-text)]'
+                          : openNow.status === 'break'
+                            ? 'text-[var(--sq-warn-text)]'
+                            : 'text-[var(--sq-text-subtle)]'
+                      }`}
+                    >
+                      {openNow.label}
+                    </span>
                   ) : (
-                    <dd className="mt-1.5 grid grid-cols-1 gap-1 sm:grid-cols-2 text-xs">
+                    <span className="text-xs text-[var(--sq-text-subtle)]">Hours unverified</span>
+                  )}
+                </div>
+
+                {business.opening_hours_verified &&
+                Array.isArray(business.operating_hours) &&
+                business.operating_hours.length > 0 ? (
+                  <dd className="grid grid-cols-1 gap-1 sm:grid-cols-2 text-xs">
+                    {WEEKDAY_ORDER.map((dayKey) => {
+                      const entry = business.operating_hours?.find((h) => h.day === dayKey);
+                      const slotLabel = entry ? formatOperatingHourSlot(entry) : 'Hours unverified';
+                      return (
+                        <div
+                          key={dayKey}
+                          className="flex items-center justify-between gap-4 py-1 border-b border-[var(--sq-border-subtle)]/60"
+                        >
+                          <span className="font-semibold text-[var(--sq-text)]">
+                            {WEEKDAY_LABELS[dayKey]}
+                          </span>
+                          <span className="font-mono tabular-nums text-[var(--sq-text-muted)] text-right">
+                            {slotLabel}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </dd>
+                ) : business.opening_hours ? (
+                  typeof business.opening_hours === 'string' ? (
+                    <dd className="text-[var(--sq-text-strong)]">{business.opening_hours}</dd>
+                  ) : (
+                    <dd className="grid grid-cols-1 gap-1 sm:grid-cols-2 text-xs">
                       {Object.entries(business.opening_hours).map(([day, hours]) => (
                         <div key={day} className="flex items-center justify-between gap-4 py-0.5">
                           <span className="font-medium text-[var(--sq-text)] capitalize">{day}</span>
@@ -901,32 +1104,150 @@ export function BusinessProfilePage() {
                         </div>
                       ))}
                     </dd>
-                  )}
-                </div>
+                  )
+                ) : (
+                  <dd className="text-xs text-[var(--sq-text-muted)]">
+                    Operating hours have not been publicly verified for this branch.
+                  </dd>
+                )}
               </div>
-            ) : null}
+            </div>
           </dl>
 
-          {!business.description &&
-          !fullLocationLine &&
-          !business.phone &&
-          !business.email &&
-          !business.website &&
-          !business.opening_hours ? (
-            <p className="text-[var(--sq-text-muted)]">
-              Additional contact and schedule details have not been added for this listing yet.
-            </p>
+          {/* Facilities, Specializations & Accessibility */}
+          {(business.specializations && business.specializations.length > 0) ||
+          (business.facilities && business.facilities.length > 0) ||
+          business.accessibility_info ? (
+            <div className="pt-4 border-t border-[var(--sq-border-subtle)] grid grid-cols-1 gap-4 sm:grid-cols-2 text-xs">
+              {business.specializations && business.specializations.length > 0 ? (
+                <div className="space-y-1">
+                  <p className="font-semibold text-[var(--sq-text-subtle)]">Specializations</p>
+                  <p className="text-[var(--sq-text-strong)] leading-relaxed">
+                    {business.specializations.join(' · ')}
+                  </p>
+                </div>
+              ) : null}
+              {business.facilities && business.facilities.length > 0 ? (
+                <div className="space-y-1">
+                  <p className="font-semibold text-[var(--sq-text-subtle)]">Published Facilities</p>
+                  <p className="text-[var(--sq-text-strong)] leading-relaxed">
+                    {business.facilities.join(' · ')}
+                  </p>
+                </div>
+              ) : null}
+              {business.accessibility_info ? (
+                <div className="space-y-1 sm:col-span-2">
+                  <p className="font-semibold text-[var(--sq-text-subtle)]">Accessibility Note</p>
+                  <p className="text-[var(--sq-text)] leading-relaxed">
+                    {business.accessibility_info}
+                  </p>
+                </div>
+              ) : null}
+            </div>
           ) : null}
         </div>
       </section>
 
-      {/* Location Pin Map (ONLY if real coordinates exist) */}
+      {/* Informational Public Services Directory (Distinct from SmartQ Bookable Services) */}
+      {Array.isArray(business.public_services) && business.public_services.length > 0 ? (
+        <section className="sq-glass-card overflow-hidden">
+          <div className="px-5 py-4 border-b border-[var(--sq-border)] flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-bold text-[var(--sq-text-strong)] flex items-center gap-2">
+                <Building2 className="h-4 w-4 text-[var(--sq-accent)]" aria-hidden="true" />
+                <span>Publicly Listed Services &amp; Departments</span>
+              </h2>
+              <p className="text-xs text-[var(--sq-text-muted)] mt-0.5">
+                Informational directory catalogue compiled from public branch sources — not active SmartQ queue services.
+              </p>
+            </div>
+            <span className="text-xs font-mono tabular-nums text-[var(--sq-text-subtle)]">
+              {business.public_services.length} listed
+            </span>
+          </div>
+
+          <div className="divide-y divide-[var(--sq-border)]">
+            {business.public_services.map((item, idx) => (
+              <div
+                key={`${item.name}-${idx}`}
+                className="px-5 py-3.5 flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="space-y-0.5 min-w-0">
+                  <h3 className="text-sm font-semibold text-[var(--sq-text-strong)]">
+                    {item.name}
+                  </h3>
+                  {item.description ? (
+                    <p className="text-xs text-[var(--sq-text-muted)]">{item.description}</p>
+                  ) : null}
+                </div>
+                <span className="text-xs font-medium text-[var(--sq-text-subtle)] shrink-0">
+                  {item.category_label}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
+
+      {/* Data Quality & Source Verification Card */}
+      {isPublicDirectory || business.source_url || business.quality_status ? (
+        <section className="sq-glass-card p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-[var(--sq-text-strong)] flex items-center gap-2">
+              <CheckCircle2 className="h-4 w-4 text-[var(--sq-accent)]" aria-hidden="true" />
+              <span>Data Quality &amp; Source Attribution</span>
+            </h2>
+            {typeof business.data_confidence_score === 'number' ? (
+              <span className="text-xs font-mono font-bold tabular-nums text-[var(--sq-text-strong)]">
+                Confidence {business.data_confidence_score}/100
+              </span>
+            ) : null}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--sq-text-muted)]">
+            <span className="font-semibold text-[var(--sq-text)]">
+              {formatQualityStatusLabel(business.quality_status)}
+            </span>
+            {business.last_verified_at || business.data_collected_at ? (
+              <>
+                <span aria-hidden="true" className="text-[var(--sq-border-strong)]">·</span>
+                <span className="font-mono tabular-nums">
+                  Audited {(business.last_verified_at ?? business.data_collected_at ?? '').slice(0, 10)}
+                </span>
+              </>
+            ) : null}
+            {business.source_url ? (
+              <>
+                <span aria-hidden="true" className="text-[var(--sq-border-strong)]">·</span>
+                <a
+                  href={business.source_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-semibold text-[var(--sq-accent)] hover:underline break-all"
+                >
+                  <span>Primary Evidence Source</span>
+                  <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                </a>
+              </>
+            ) : null}
+          </div>
+
+          <p className="text-xs text-[var(--sq-text-subtle)] flex items-start gap-1.5 leading-relaxed">
+            <Info className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>
+              Directory verification reflects public source accuracy only and does not enable SmartQ queue booking or certify business ownership.
+            </span>
+          </p>
+        </section>
+      ) : null}
+
+      {/* Location Pin Map (ONLY if verified Bhopal branch coordinates exist) */}
       {hasCoords ? (
         <section className="space-y-3">
           <div>
             <h2 className="text-base font-bold text-[var(--sq-text-strong)]">Location Map</h2>
             <p className="text-xs text-[var(--sq-text-muted)] mt-0.5">
-              Exact coordinates provided for this business listing.
+              Verified branch coordinates for this Bhopal business listing.
             </p>
           </div>
           <div className="sq-glass-card overflow-hidden p-1.5">
@@ -940,53 +1261,55 @@ export function BusinessProfilePage() {
         </section>
       ) : null}
 
-      {/* Active Services */}
-      <section className="sq-glass-card overflow-hidden">
-        <div className="px-5 py-4 border-b border-[var(--sq-border)]">
-          <h2 className="text-base font-bold text-[var(--sq-text-strong)]">Available Services</h2>
-          <p className="text-xs text-[var(--sq-text-muted)] mt-0.5">
-            Active services listed by this business.
-          </p>
-        </div>
-
-        {services.length === 0 ? (
-          <p className="px-5 py-6 text-sm text-[var(--sq-text-muted)]">
-            No active services have been published for this business yet.
-          </p>
-        ) : (
-          <div className="divide-y divide-[var(--sq-border)]">
-            {services.map((service) => {
-              const feeText = formatFee(service.fee_amount, service.currency);
-              return (
-                <div
-                  key={service.id}
-                  className="px-5 py-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"
-                >
-                  <div className="space-y-0.5 min-w-0">
-                    <h3 className="text-sm font-bold text-[var(--sq-text-strong)]">
-                      {service.name}
-                    </h3>
-                    {service.description ? (
-                      <p className="text-xs text-[var(--sq-text-muted)]">{service.description}</p>
-                    ) : null}
-                  </div>
-                  <div className="flex items-center gap-3 text-xs font-mono tabular-nums text-[var(--sq-text-muted)] shrink-0">
-                    {service.estimated_duration_minutes !== null ? (
-                      <span>{service.estimated_duration_minutes} min</span>
-                    ) : null}
-                    {service.estimated_duration_minutes !== null && feeText ? (
-                      <span aria-hidden="true">·</span>
-                    ) : null}
-                    {feeText ? (
-                      <span className="font-bold text-[var(--sq-accent)]">{feeText}</span>
-                    ) : null}
-                  </div>
-                </div>
-              );
-            })}
+      {/* Active SmartQ Bookable Services (Only shown for verified partners or when real operational services exist) */}
+      {business.is_verified || services.length > 0 ? (
+        <section className="sq-glass-card overflow-hidden">
+          <div className="px-5 py-4 border-b border-[var(--sq-border)]">
+            <h2 className="text-base font-bold text-[var(--sq-text-strong)]">Available Services</h2>
+            <p className="text-xs text-[var(--sq-text-muted)] mt-0.5">
+              Active bookable queue services configured by this business.
+            </p>
           </div>
-        )}
-      </section>
+
+          {services.length === 0 ? (
+            <p className="px-5 py-6 text-sm text-[var(--sq-text-muted)]">
+              No active services have been published for this business yet.
+            </p>
+          ) : (
+            <div className="divide-y divide-[var(--sq-border)]">
+              {services.map((service) => {
+                const feeText = formatFee(service.fee_amount, service.currency);
+                return (
+                  <div
+                    key={service.id}
+                    className="px-5 py-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"
+                  >
+                    <div className="space-y-0.5 min-w-0">
+                      <h3 className="text-sm font-bold text-[var(--sq-text-strong)]">
+                        {service.name}
+                      </h3>
+                      {service.description ? (
+                        <p className="text-xs text-[var(--sq-text-muted)]">{service.description}</p>
+                      ) : null}
+                    </div>
+                    <div className="flex items-center gap-3 text-xs font-mono tabular-nums text-[var(--sq-text-muted)] shrink-0">
+                      {service.estimated_duration_minutes !== null ? (
+                        <span>{service.estimated_duration_minutes} min</span>
+                      ) : null}
+                      {service.estimated_duration_minutes !== null && feeText ? (
+                        <span aria-hidden="true">·</span>
+                      ) : null}
+                      {feeText ? (
+                        <span className="font-bold text-[var(--sq-accent)]">{feeText}</span>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      ) : null}
 
       {/* Active Counters */}
       {counters.length > 0 ? (
